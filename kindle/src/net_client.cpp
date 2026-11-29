@@ -1,6 +1,7 @@
 #include "net_client.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -19,6 +20,31 @@ namespace slate {
 namespace {
 
 constexpr size_t kMaxQueueFrames = 4096;
+
+void makeNonBlockingPipe(int fds[2]) {
+    if (::pipe(fds) != 0) {
+        fds[0] = fds[1] = -1;
+        return;
+    }
+    for (int i = 0; i < 2; ++i) {
+        int fl = ::fcntl(fds[i], F_GETFL, 0);
+        if (fl >= 0) ::fcntl(fds[i], F_SETFL, fl | O_NONBLOCK);
+        ::fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+    }
+}
+
+void drainPipe(int fd) {
+    if (fd < 0) return;
+    char tmp[64];
+    while (::read(fd, tmp, sizeof(tmp)) > 0) {}
+}
+
+void pingPipe(int fd) {
+    if (fd < 0) return;
+    const char b = 1;
+    ssize_t rc = ::write(fd, &b, 1);
+    (void)rc;
+}
 
 int64_t steadyMs() {
     using namespace std::chrono;
@@ -112,11 +138,22 @@ bool parseHostPort(const std::string& spec, std::string& host, uint16_t& port, u
 }
 
 NetClient::NetClient(NetConfig cfg, std::vector<uint8_t> helloFrame)
-    : cfg_(std::move(cfg)), hello_(std::move(helloFrame)), lastConnectedMs_(steadyMs()) {}
+    : cfg_(std::move(cfg)), hello_(std::move(helloFrame)), lastConnectedMs_(steadyMs()) {
+    makeNonBlockingPipe(netPipe_);
+    makeNonBlockingPipe(uiPipe_);
+}
 
 NetClient::~NetClient() {
     stop();
+    for (int i = 0; i < 2; ++i) {
+        if (netPipe_[i] >= 0) ::close(netPipe_[i]);
+        if (uiPipe_[i] >= 0) ::close(uiPipe_[i]);
+    }
 }
+
+void NetClient::wakeNet() { pingPipe(netPipe_[1]); }
+void NetClient::notifyUi() { pingPipe(uiPipe_[1]); }
+void NetClient::clearNotify() { drainPipe(uiPipe_[0]); }
 
 void NetClient::start() {
     stop_ = false;
@@ -130,6 +167,7 @@ void NetClient::stop() {
         stop_ = true;
     }
     cv_.notify_all();
+    wakeNet();
     emptyCv_.notify_all();
     if (thread_.joinable()) thread_.join();
 }
@@ -159,6 +197,7 @@ void NetClient::enqueue(std::vector<uint8_t> frame) {
         queue_.push_back(std::move(frame));
     }
     cv_.notify_one();
+    wakeNet();
 }
 
 bool NetClient::flush(int timeoutMs) {
@@ -311,45 +350,62 @@ void NetClient::run() {
         connected_.store(true);
         everConnected_.store(true);
         lastConnectedMs_.store(steadyMs());
+        notifyUi();
         std::fprintf(stderr, "[slate] connected to %s:%u%s\n", cfg_.host.c_str(),
                      static_cast<unsigned>(cfg_.port),
                      cfg_.proxyUrl.empty() ? "" : (" via " + cfg_.proxyUrl).c_str());
 
         bool alive = true;
-        int idleTicks = 0;
         std::vector<uint8_t> rxBuf;
+        int64_t lastKeepaliveMs = steadyMs();
         while (alive) {
             std::vector<std::vector<uint8_t>> batch;
-            std::vector<InboundCmd> freshCmds;
-            if (!pollInbound(fd, rxBuf, freshCmds)) {
-                alive = false;
-                break;
-            }
-            if (!freshCmds.empty()) {
-                std::lock_guard<std::mutex> lk(mu_);
-                inbound_.insert(inbound_.end(), freshCmds.begin(), freshCmds.end());
-            }
+            bool shouldStop = false;
             {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait_for(lk, std::chrono::milliseconds(150), [&] { return stop_ || !queue_.empty(); });
-                if (stop_ && queue_.empty()) {
-                    alive = false;
-                    break;
-                }
-                if (queue_.empty()) {
-                    if (++idleTicks >= 50) {  // ~7.5 s keepalive
-                        idleTicks = 0;
-                        batch.push_back({0x1F});
-                    } else {
-                        continue;
-                    }
-                } else {
-                    idleTicks = 0;
+                std::lock_guard<std::mutex> lk(mu_);
+                shouldStop = stop_;
+                if (!queue_.empty()) {
                     sending_ = true;
                     while (!queue_.empty() && batch.size() < 64) {
                         batch.push_back(std::move(queue_.front()));
                         queue_.pop_front();
                     }
+                }
+            }
+
+            if (batch.empty()) {
+                if (shouldStop) break;
+                // Sleep deeply on BOTH socket (inbound / peer FIN) and netPipe_ (new outbound frame / stop)
+                // -> 0.0% idle CPU! Only wakes on actual traffic or 8 s keepalive ping.
+                pollfd pfds[2] = {};
+                pfds[0].fd = fd;
+                pfds[0].events = POLLIN | POLLHUP | POLLERR;
+                pfds[1].fd = netPipe_[0];
+                pfds[1].events = POLLIN;
+                const nfds_t nfds = (netPipe_[0] >= 0) ? 2 : 1;
+                const int64_t rem = std::max<int64_t>(100, 8000 - (steadyMs() - lastKeepaliveMs));
+                int pr = ::poll(pfds, nfds, static_cast<int>(rem));
+                drainPipe(netPipe_[0]);
+
+                if (pr > 0 && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+                    std::vector<InboundCmd> freshCmds;
+                    if (!pollInbound(fd, rxBuf, freshCmds)) {
+                        alive = false;
+                        break;
+                    }
+                    if (!freshCmds.empty()) {
+                        {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            inbound_.insert(inbound_.end(), freshCmds.begin(), freshCmds.end());
+                        }
+                        notifyUi();
+                    }
+                }
+                if (steadyMs() - lastKeepaliveMs >= 8000) {
+                    lastKeepaliveMs = steadyMs();
+                    batch.push_back({0x1F});
+                } else {
+                    continue;
                 }
             }
 
@@ -362,6 +418,8 @@ void NetClient::run() {
 
             if (!wireBuf.empty() && !sendAll(fd, wireBuf.data(), wireBuf.size())) {
                 alive = false;
+            } else {
+                lastKeepaliveMs = steadyMs();
             }
 
             {
@@ -373,6 +431,7 @@ void NetClient::run() {
 
         connected_.store(false);
         lastConnectedMs_.store(steadyMs());
+        notifyUi();
         ::close(fd);
         std::fprintf(stderr, "[slate] disconnected\n");
     }

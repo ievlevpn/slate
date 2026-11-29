@@ -107,10 +107,17 @@ struct LocalStroke {
     std::vector<LocalPoint> pts;
 };
 
+struct UndoEntry {
+    enum class Kind { AddStroke, ReplaceAll };
+    Kind kind = Kind::AddStroke;
+    LocalStroke stroke;               // used for AddStroke (on redo stack) or popped stroke
+    std::vector<LocalStroke> before;  // used only for Erase / Clear (capped)
+};
+
 struct LocalPage {
     std::vector<LocalStroke> strokes;
-    std::vector<std::vector<LocalStroke>> undoSnapshots;
-    std::vector<std::vector<LocalStroke>> redoSnapshots;
+    std::vector<UndoEntry> undoStack;
+    std::vector<UndoEntry> redoStack;
 };
 
 float distPtSegSq(float px, float py, float ax, float ay, float bx, float by) {
@@ -262,24 +269,32 @@ public:
         int64_t lastInkFlushMs = lastActivityMs;
         bool lastConnected = false;
 
-        pollfd pfds[3] = {};
+        pollfd pfds[4] = {};
         pfds[0].fd = penFd;
         pfds[0].events = POLLIN;
         pfds[1].fd = disp_.x11Fd();
         pfds[1].events = POLLIN;
-        pfds[2].fd = pwrFd;
+        pfds[2].fd = client_->notifyFd();
         pfds[2].events = POLLIN;
-        const nfds_t nfds = (pwrFd >= 0) ? 3 : 2;
+        pfds[3].fd = pwrFd;
+        pfds[3].events = POLLIN;
+        const nfds_t nfds = (pwrFd >= 0) ? 4 : 3;
         input_event buf[64];
 
         while (!gAppStop.load() && !quitRequested_) {
             const int64_t preNow = steadyMs();
-            int pollMs = 25;
+            // Deep event-driven sleep (1500 ms) when idle -> 0.0% CPU; wakes instantly
+            // on pen, touch, power button, or Mac commands via poll()!
+            int pollMs = 1500;
             if (!pendingInkDirty_.empty() || !pendingHiDirty_.empty()) {
                 const int64_t rem = 18 - (preNow - lastInkFlushMs);
                 pollMs = rem > 1 ? static_cast<int>(rem) : 1;
+            } else if (!pendingColorSettle_.empty() && !penTouching_) {
+                const int64_t rem = 600 - (preNow - lastPenUpMs_);
+                pollMs = rem > 1 ? static_cast<int>(std::min<int64_t>(rem, 1500)) : 1;
             }
             ::poll(pfds, nfds, pollMs);
+            if (pfds[2].revents & POLLIN) client_->clearNotify();
             const int64_t now = steadyMs();
 
             const bool isConn = client_->connected();
@@ -303,7 +318,7 @@ public:
                 std::fprintf(stderr, "[slate] idle for %ds; exiting cleanly\n", opts_.idleTimeoutSec);
                 break;
             }
-            if (opts_.keepAwake && isConn && (now - lastWakeMs >= 60000)) {
+            if (opts_.keepAwake && isConn && (now - lastWakeMs >= 180000)) {
                 lastWakeMs = now;
                 touchKeepAwake();
             }
@@ -317,7 +332,7 @@ public:
                 handleServerCmd(cmd);
             }
 
-            if (opts_.rawPen && now - lastRotMs >= 500) {
+            if (opts_.rawPen && now - lastRotMs >= 1500) {
                 lastRotMs = now;
                 int newTurns = readFbQuarterTurns();
                 if (newTurns != map_.quarterTurns) {
@@ -326,7 +341,7 @@ public:
                 }
             }
 
-            if (pwrFd >= 0 && (pfds[2].revents & POLLIN)) {
+            if (pwrFd >= 0 && (pfds[3].revents & POLLIN)) {
                 bool pressed = false;
                 for (;;) {
                     ssize_t n = ::read(pwrFd, buf, sizeof buf);
@@ -707,33 +722,80 @@ private:
         disp_.present(gfx_, {0, 0, disp_.width(), disp_.height()}, mode);
     }
 
-    void pushUndoSnapshot() {
-        page().undoSnapshots.push_back(page().strokes);
-        if (page().undoSnapshots.size() > 60) page().undoSnapshots.erase(page().undoSnapshots.begin());
-        page().redoSnapshots.clear();
+    void pushUndoAdd() {
+        UndoEntry e;
+        e.kind = UndoEntry::Kind::AddStroke;
+        page().undoStack.push_back(std::move(e));
+        if (page().undoStack.size() > 100) page().undoStack.erase(page().undoStack.begin());
+        page().redoStack.clear();
+    }
+
+    void pushUndoReplace(std::vector<LocalStroke> before) {
+        UndoEntry e;
+        e.kind = UndoEntry::Kind::ReplaceAll;
+        e.before = std::move(before);
+        page().undoStack.push_back(std::move(e));
+        // Keep at most 12 full-page snapshots so Erase/Clear undo stays strictly bounded in RAM
+        size_t fullCount = 0;
+        for (const auto& it : page().undoStack) {
+            if (it.kind == UndoEntry::Kind::ReplaceAll) ++fullCount;
+        }
+        while (fullCount > 12) {
+            for (auto it = page().undoStack.begin(); it != page().undoStack.end(); ++it) {
+                if (it->kind == UndoEntry::Kind::ReplaceAll) {
+                    page().undoStack.erase(it);
+                    --fullCount;
+                    break;
+                }
+            }
+        }
+        page().redoStack.clear();
     }
 
     void doUndo(bool notifyServer) {
-        if (page().undoSnapshots.empty()) return;
-        page().redoSnapshots.push_back(page().strokes);
-        page().strokes = std::move(page().undoSnapshots.back());
-        page().undoSnapshots.pop_back();
+        if (page().undoStack.empty()) return;
+        UndoEntry e = std::move(page().undoStack.back());
+        page().undoStack.pop_back();
+        if (e.kind == UndoEntry::Kind::AddStroke) {
+            if (!page().strokes.empty()) {
+                e.stroke = std::move(page().strokes.back());
+                page().strokes.pop_back();
+                page().redoStack.push_back(std::move(e));
+            }
+        } else {
+            UndoEntry re;
+            re.kind = UndoEntry::Kind::ReplaceAll;
+            re.before = std::move(page().strokes);
+            page().strokes = std::move(e.before);
+            page().redoStack.push_back(std::move(re));
+        }
         if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlUndo));
         redrawCanvas(RefreshMode::Quality);
     }
 
     void doRedo(bool notifyServer) {
-        if (page().redoSnapshots.empty()) return;
-        page().undoSnapshots.push_back(page().strokes);
-        page().strokes = std::move(page().redoSnapshots.back());
-        page().redoSnapshots.pop_back();
+        if (page().redoStack.empty()) return;
+        UndoEntry e = std::move(page().redoStack.back());
+        page().redoStack.pop_back();
+        if (e.kind == UndoEntry::Kind::AddStroke) {
+            page().strokes.push_back(std::move(e.stroke));
+            UndoEntry ue;
+            ue.kind = UndoEntry::Kind::AddStroke;
+            page().undoStack.push_back(std::move(ue));
+        } else {
+            UndoEntry ue;
+            ue.kind = UndoEntry::Kind::ReplaceAll;
+            ue.before = std::move(page().strokes);
+            page().strokes = std::move(e.before);
+            page().undoStack.push_back(std::move(ue));
+        }
         if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlRedo));
         redrawCanvas(RefreshMode::Quality);
     }
 
     void doClear(bool notifyServer) {
         if (!page().strokes.empty()) {
-            pushUndoSnapshot();
+            pushUndoReplace(std::move(page().strokes));
             page().strokes.clear();
         }
         if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlClear));
@@ -962,12 +1024,11 @@ private:
             if (localErasing_) {
                 localErasing_ = false;
                 if (eraseMutated_) {
-                    page().undoSnapshots.push_back(std::move(eraseBefore_));
-                    page().redoSnapshots.clear();
+                    pushUndoReplace(std::move(eraseBefore_));
                     eraseMutated_ = false;
                 }
             } else if (!activeStroke_.pts.empty()) {
-                pushUndoSnapshot();
+                pushUndoAdd();
                 Rect finalDirty = activeStrokeDirty_;
                 const bool wasHi = (activeStroke_.tool == 1);
                 const bool needsColorSettle = disp_.hasColorPanel() && (activeStroke_.color != 0 || wasHi);

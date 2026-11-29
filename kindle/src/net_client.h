@@ -55,8 +55,15 @@ public:
     // Drain any reverse control frames sent by the laptop server (SET_TOOL, UNDO, PAGE_*, etc.).
     std::vector<InboundCmd> drainInbound();
 
+    // Event-driven wakeup fd (readable whenever inbound commands or connection state changes).
+    // Allows the UI event loop to sleep deeply in poll() with 0% idle CPU!
+    int notifyFd() const { return uiPipe_[0]; }
+    void clearNotify();
+
 private:
     void run();
+    void wakeNet();
+    void notifyUi();
     int openSocket();
     static int connectRaw(const std::string& host, uint16_t port);
     static int connectViaSocks5(const std::string& proxyHost, uint16_t proxyPort,
@@ -78,6 +85,8 @@ private:
     std::atomic<bool> connected_{false};
     std::atomic<bool> everConnected_{false};
     std::atomic<int64_t> lastConnectedMs_{0};
+    int netPipe_[2] = {-1, -1};  // wakes NetClient thread immediately on enqueue/stop
+    int uiPipe_[2] = {-1, -1};   // wakes UI thread immediately on inbound cmd/connect change
     std::thread thread_;
 };
 

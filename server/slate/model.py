@@ -360,14 +360,19 @@ class BoardState:
         self._touch()
         return {"type": "view", "view": copy.deepcopy(self.view)}
 
+    def _push_undo(self, action: dict[str, Any]) -> None:
+        self.page.undo_stack.append(action)
+        if len(self.page.undo_stack) > 100:
+            del self.page.undo_stack[:-100]
+        self.page.redo_stack.clear()
+
     def _finish_stroke(self) -> list[dict[str, Any]]:
         s = self.active_stroke
         self.active_stroke = None
         if s is None or not s["points"]:
             return []
         self.page.strokes.append(s)
-        self.page.undo_stack.append({"op": "add", "stroke": s})
-        self.page.redo_stack.clear()
+        self._push_undo({"op": "add", "stroke": s})
         self._touch()
         return [
             {
@@ -387,14 +392,13 @@ class BoardState:
         self._erase_mutated = False
         if not mutated or before is None:
             return []
-        self.page.undo_stack.append(
+        self._push_undo(
             {
                 "op": "replace_page_strokes",
                 "before": before,
                 "after": list(self.page.strokes),
             }
         )
-        self.page.redo_stack.clear()
         self._touch()
         return [{"type": "history", "canUndo": True, "canRedo": False}]
 
@@ -647,8 +651,7 @@ class BoardState:
             self._finish_erase()
         if not self.page.strokes:
             return []
-        self.page.undo_stack.append({"op": "clear", "strokes": list(self.page.strokes)})
-        self.page.redo_stack.clear()
+        self._push_undo({"op": "clear", "strokes": list(self.page.strokes)})
         self.page.strokes = []
         self._touch()
         return [self._page_event()]

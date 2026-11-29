@@ -386,7 +386,7 @@ int main(int argc, char** argv) {
     input_event buf[64];
 
     while (!gStop.load()) {
-        int r = ::poll(pfds, nfds, 250);
+        int r = ::poll(pfds, nfds, 1000);
         const int64_t now = monotonicMs();
 
         // Guard 1: Server closed or unreachable -> auto-stop
@@ -404,8 +404,8 @@ int main(int argc, char** argv) {
             break;
         }
 
-        // Gently nudge idle timeout every 60 s while actively connected (never blocks power button)
-        if (keepAwake && client.connected() && (now - lastWakeTouchMs >= 60000)) {
+        // Gently nudge idle timeout every 180 s while actively connected (never blocks power button)
+        if (keepAwake && client.connected() && (now - lastWakeTouchMs >= 180000)) {
             lastWakeTouchMs = now;
             touchKeepAwake();
         }
