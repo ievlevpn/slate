@@ -1,0 +1,660 @@
+"""Slate asyncio server: SLTE v1.1 TCP receiver + HTTP/REST/WebSocket bridge."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import mimetypes
+import socket
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
+
+from .model import BoardState
+from .pdf_import import render_pdf_to_pngs
+from .protocol import (
+    FLAG_BUTTON,
+    FLAG_ERASER,
+    MAGIC,
+    MSG_CTRL_CLEAR,
+    MSG_CTRL_PAGE_NEW,
+    MSG_CTRL_PAGE_NEXT,
+    MSG_CTRL_PAGE_PREV,
+    MSG_CTRL_PING,
+    MSG_CTRL_REDO,
+    MSG_CTRL_UNDO,
+    MSG_DEVICE_STATUS,
+    MSG_PEN_DOWN,
+    MSG_PEN_LEAVE,
+    MSG_PEN_MOVE,
+    MSG_PEN_NEAR,
+    MSG_PEN_UP,
+    MSG_SET_CANVAS,
+    MSG_SET_TEMPLATE,
+    MSG_SET_TOOL,
+    PROTO_VERSION,
+    TEMPLATE_NAMES,
+    pack_template_frame,
+    pack_tool_frame,
+    unpack_canvas_payload,
+    unpack_hello_header,
+    unpack_pen_payload,
+    unpack_status_payload,
+    unpack_tool_payload,
+)
+from .storage import SessionStore
+from .ws import WSClient, compute_ws_accept
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+MAX_UPLOAD_BYTES = 40 * 1024 * 1024  # 40 MB PDF / slide upload cap
+
+
+class SlateServer:
+    def __init__(
+        self,
+        tcp_host: str = "0.0.0.0",
+        tcp_port: int = 9876,
+        http_host: str = "127.0.0.1",
+        http_port: int = 9877,
+        data_dir: Path | None = None,
+        persist: bool = True,
+        verbose: bool = True,
+    ) -> None:
+        self.tcp_host = tcp_host
+        self.tcp_port = tcp_port
+        self.http_host = http_host
+        self.http_port = http_port
+        self.persist = persist
+        self.verbose = verbose
+
+        self.store = SessionStore(data_dir) if persist else None
+        self.board = BoardState()
+        if self.store is not None:
+            latest = self.store.latest_session_id()
+            if latest:
+                saved = self.store.load_session(latest)
+                if saved:
+                    self.board.load_from_storage(saved)
+            else:
+                self.board.session_id = self.store.make_session_id()
+                self.store.save_session(self.board.to_storage())
+
+        self.ws_clients: set[WSClient] = set()
+        self._tcp_server: asyncio.AbstractServer | None = None
+        self._http_server: asyncio.AbstractServer | None = None
+        self._active_device_writer: asyncio.StreamWriter | None = None
+        self._save_task: asyncio.Task[None] | None = None
+
+    def _log(self, msg: str) -> None:
+        if self.verbose:
+            ts = time.strftime("%H:%M:%S")
+            print(f"[{ts}] {msg}", flush=True)
+
+    @staticmethod
+    def _detect_lan_ip() -> str:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            s.close()
+            return ip
+        except OSError:
+            return "127.0.0.1"
+
+    def _schedule_save(self) -> None:
+        if self.store is None or not self.board.dirty:
+            return
+        if self._save_task is not None and not self._save_task.done():
+            return
+        self._save_task = asyncio.create_task(self._debounced_save())
+
+    async def _debounced_save(self) -> None:
+        try:
+            await asyncio.sleep(0.35)
+            self._save_now()
+        except asyncio.CancelledError:
+            pass
+
+    def _save_now(self) -> None:
+        if self.store is None:
+            return
+        self.store.save_session(self.board.to_storage())
+        self.board.dirty = False
+
+    async def start(self) -> None:
+        self._tcp_server = await asyncio.start_server(
+            self._handle_device_tcp, self.tcp_host, self.tcp_port
+        )
+        self._http_server = await asyncio.start_server(
+            self._handle_http, self.http_host, self.http_port
+        )
+        self.tcp_port = self._tcp_server.sockets[0].getsockname()[1]
+        self.http_port = self._http_server.sockets[0].getsockname()[1]
+        self._log(f"Slate TCP receiver listening on {self.tcp_host}:{self.tcp_port}")
+        self._log(f"Slate Presenter Studio:  http://{self.http_host}:{self.http_port}/")
+        self._log(f"Slate Audience Stage:    http://{self.http_host}:{self.http_port}/stage")
+
+    async def stop(self) -> None:
+        if self._save_task is not None:
+            self._save_task.cancel()
+        if self.board.dirty:
+            self._save_now()
+        for client in list(self.ws_clients):
+            await client.close()
+        self.ws_clients.clear()
+        if self._active_device_writer is not None:
+            self._active_device_writer.close()
+        if self._tcp_server is not None:
+            self._tcp_server.close()
+            await self._tcp_server.wait_closed()
+        if self._http_server is not None:
+            self._http_server.close()
+            await self._http_server.wait_closed()
+
+    async def broadcast(self, events: list[dict[str, Any]]) -> None:
+        if self.board.dirty:
+            self._schedule_save()
+        if not events or not self.ws_clients:
+            return
+        payloads = [json.dumps(ev, separators=(",", ":")) for ev in events]
+        dead: list[WSClient] = []
+        for client in list(self.ws_clients):
+            if client.closed:
+                dead.append(client)
+                continue
+            for p in payloads:
+                await client.send_text(p)
+                if client.closed:
+                    dead.append(client)
+                    break
+        for c in dead:
+            self.ws_clients.discard(c)
+
+    async def _handle_device_tcp(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        peer = writer.get_extra_info("peername")
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+        if self._active_device_writer is not None and not self._active_device_writer.is_closing():
+            self._active_device_writer.close()
+        self._active_device_writer = writer
+
+        try:
+            header = await reader.readexactly(14)
+            magic, version, flags, width, height, max_p, name_len = unpack_hello_header(header)
+            if magic != MAGIC or version != PROTO_VERSION or name_len > 128:
+                self._log(f"Rejected invalid SLTE handshake from {peer}")
+                return
+            name_bytes = await reader.readexactly(name_len) if name_len else b""
+            name = name_bytes.decode("utf-8", errors="replace")
+            shadow = bool(flags & 0x01)
+            self._log(
+                f"Device connected: {name!r} ({width}x{height}, p_max={max_p}, "
+                f"{'shadow' if shadow else 'standalone'}) from {peer}"
+            )
+            ev = self.board.set_device_connected(name, width, height, max_p, shadow)
+            await self.broadcast([ev])
+
+            while True:
+                type_byte = await reader.readexactly(1)
+                msg_type = type_byte[0]
+                if MSG_PEN_NEAR <= msg_type <= MSG_PEN_LEAVE:
+                    raw = await reader.readexactly(15)
+                    x, y, p, pflags, t_ms = unpack_pen_payload(raw)
+                    events = self.board.handle_pen(msg_type, x, y, p, pflags, t_ms)
+                    await self.broadcast(events)
+                elif msg_type == MSG_SET_TOOL:
+                    raw = await reader.readexactly(3)
+                    tool_name, color_idx, width_val = unpack_tool_payload(raw)
+                    await self.broadcast([self.board.set_tool(tool_name, color_idx, width_val)])
+                elif msg_type == MSG_SET_CANVAS:
+                    raw = await reader.readexactly(4)
+                    cw, ch = unpack_canvas_payload(raw)
+                    await self.broadcast([self.board.set_device_canvas(cw, ch)])
+                elif msg_type == MSG_DEVICE_STATUS:
+                    raw = await reader.readexactly(3)
+                    batt, rssi, charging = unpack_status_payload(raw)
+                    await self.broadcast([self.board.set_device_status(batt, rssi, charging)])
+                elif msg_type == MSG_SET_TEMPLATE:
+                    raw = await reader.readexactly(1)
+                    tpl = TEMPLATE_NAMES.get(raw[0], "blank")
+                    await self.broadcast([self.board.update_view({"template": tpl})])
+                elif msg_type == MSG_CTRL_UNDO:
+                    await self.broadcast(self.board.undo())
+                elif msg_type == MSG_CTRL_REDO:
+                    await self.broadcast(self.board.redo())
+                elif msg_type == MSG_CTRL_CLEAR:
+                    await self.broadcast(self.board.clear_page())
+                elif msg_type == MSG_CTRL_PAGE_NEXT:
+                    await self.broadcast(self.board.page_next())
+                elif msg_type == MSG_CTRL_PAGE_PREV:
+                    await self.broadcast(self.board.page_prev())
+                elif msg_type == MSG_CTRL_PAGE_NEW:
+                    await self.broadcast(self.board.page_new())
+                elif msg_type == MSG_CTRL_PING:
+                    pass
+                else:
+                    self._log(f"Unknown SLTE frame 0x{msg_type:02x}; closing stream")
+                    break
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            pass
+        finally:
+            if self._active_device_writer is writer:
+                self._active_device_writer = None
+                self._log(f"Device disconnected ({peer})")
+                await self.broadcast(self.board.set_device_disconnected())
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except (ConnectionError, OSError):
+                pass
+
+    async def _handle_http(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            req_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+            if not req_line:
+                return
+            parts = req_line.decode("latin1").strip().split(" ")
+            if len(parts) < 2:
+                return
+            method, raw_path = parts[0], parts[1].split("?", 1)[0]
+            path = unquote(raw_path)
+
+            headers: dict[str, str] = {}
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                if not line or line in (b"\r\n", b"\n"):
+                    break
+                decoded = line.decode("latin1").strip()
+                if ":" in decoded:
+                    k, v = decoded.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+
+            if path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
+                await self._handle_ws(reader, writer, headers)
+                return
+
+            body = b""
+            content_len = int(headers.get("content-length", "0") or "0")
+            if content_len > MAX_UPLOAD_BYTES:
+                await self._send_json(writer, 413, {"error": "Payload too large"})
+                return
+            if content_len > 0:
+                body = await asyncio.wait_for(reader.readexactly(content_len), timeout=30.0)
+
+            await self._route_http(writer, method, path, headers, body)
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, OSError):
+            pass
+        finally:
+            if not writer.is_closing():
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except (ConnectionError, OSError):
+                    pass
+
+    async def _route_http(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: bytes,
+    ) -> None:
+        head_only = method == "HEAD"
+
+        if path == "/health" and method in ("GET", "HEAD"):
+            lan_ip = self._detect_lan_ip()
+            await self._send_json(
+                writer,
+                200,
+                {
+                    "ok": True,
+                    "session": self.board.session_id,
+                    "serverAddr": f"{lan_ip}:{self.tcp_port}",
+                    "device": self.board.device,
+                    "viewers": len(self.ws_clients),
+                    "pages": len(self.board.pages),
+                },
+                head_only=head_only,
+            )
+            return
+
+        # REST API: Sessions
+        if path == "/api/sessions" and method == "GET":
+            sessions = self.store.list_sessions() if self.store else []
+            await self._send_json(
+                writer, 200, {"current": self.board.session_id, "sessions": sessions}
+            )
+            return
+
+        if path == "/api/sessions" and method == "POST":
+            payload = json.loads(body.decode("utf-8")) if body else {}
+            if self.store is not None:
+                self._save_now()
+                new_id = self.store.make_session_id()
+            else:
+                new_id = time.strftime("lec-%Y%m%d-%H%M%S")
+            title = str(payload.get("title") or "").strip() or time.strftime("Lecture — %b %d, %H:%M")
+            dev_copy = dict(self.board.device)
+            view_copy = dict(self.board.view)
+            self.board = BoardState(session_id=new_id, title=title)
+            self.board.device = dev_copy
+            self.board.view = view_copy
+            self._save_now()
+            await self.broadcast([self.board.snapshot()])
+            await self._send_json(writer, 200, {"ok": True, "id": new_id, "title": title})
+            return
+
+        if path.startswith("/api/sessions/"):
+            rest = path[len("/api/sessions/") :]
+            if rest.endswith("/load") and method == "POST":
+                sid = rest[: -len("/load")]
+                if self.store is None:
+                    await self._send_json(writer, 400, {"error": "Persistence disabled"})
+                    return
+                self._save_now()
+                saved = self.store.load_session(sid)
+                if not saved:
+                    await self._send_json(writer, 404, {"error": "Session not found"})
+                    return
+                self.board.load_from_storage(saved)
+                await self.broadcast([self.board.snapshot()])
+                await self._send_json(writer, 200, {"ok": True, "id": sid})
+                return
+
+            sid = rest
+            if method == "PATCH":
+                payload = json.loads(body.decode("utf-8")) if body else {}
+                title = str(payload.get("title") or "").strip()
+                if not title:
+                    await self._send_json(writer, 400, {"error": "Missing title"})
+                    return
+                if sid == self.board.session_id:
+                    self.board.title = title
+                    self._save_now()
+                    await self.broadcast([self.board.snapshot()])
+                elif self.store is not None:
+                    saved = self.store.load_session(sid)
+                    if not saved:
+                        await self._send_json(writer, 404, {"error": "Session not found"})
+                        return
+                    saved["title"] = title
+                    saved["updatedAt"] = int(time.time())
+                    self.store.save_session(saved)
+                await self._send_json(writer, 200, {"ok": True, "id": sid, "title": title})
+                return
+
+            if method == "DELETE":
+                if self.store is None:
+                    await self._send_json(writer, 400, {"error": "Persistence disabled"})
+                    return
+                self.store.delete_session(sid)
+                if sid == self.board.session_id:
+                    latest = self.store.latest_session_id()
+                    dev_copy = dict(self.board.device)
+                    if latest and (saved := self.store.load_session(latest)):
+                        self.board.load_from_storage(saved)
+                    else:
+                        self.board = BoardState(session_id=self.store.make_session_id())
+                        self.board.device = dev_copy
+                        self._save_now()
+                    await self.broadcast([self.board.snapshot()])
+                await self._send_json(writer, 200, {"ok": True})
+                return
+
+        # REST API: Slide image upload & PDF deck import
+        if path == "/api/upload-slide" and method == "POST":
+            if not body:
+                await self._send_json(writer, 400, {"error": "Empty upload"})
+                return
+            fname = headers.get("x-filename", "slide.png")
+            ext = Path(fname).suffix.lstrip(".") or "png"
+            if self.store is None:
+                await self._send_json(writer, 400, {"error": "Asset storage unavailable"})
+                return
+            asset_name = self.store.save_asset(body, ext)
+            url = f"/api/assets/{asset_name}"
+            await self.broadcast(self.board.set_page_backdrop(url))
+            await self._send_json(writer, 200, {"ok": True, "url": url})
+            return
+
+        if path == "/api/upload-pdf" and method == "POST":
+            if not body:
+                await self._send_json(writer, 400, {"error": "Empty PDF"})
+                return
+            if self.store is None:
+                await self._send_json(writer, 400, {"error": "Asset storage unavailable"})
+                return
+            try:
+                loop = asyncio.get_running_loop()
+                pngs = await loop.run_in_executor(None, render_pdf_to_pngs, body)
+            except Exception as exc:
+                await self._send_json(writer, 400, {"error": str(exc)})
+                return
+            urls = [f"/api/assets/{self.store.save_asset(p, 'png')}" for p in pngs]
+            await self.broadcast(self.board.import_slide_pages(urls))
+            await self._send_json(writer, 200, {"ok": True, "pages": len(urls), "urls": urls})
+            return
+
+        if path.startswith("/api/assets/") and method in ("GET", "HEAD"):
+            if self.store is None:
+                await self._send_http(writer, 404, "text/plain", b"Not Found")
+                return
+            asset_name = path[len("/api/assets/") :]
+            res = self.store.read_asset(asset_name)
+            if res is None:
+                await self._send_http(writer, 404, "text/plain", b"Not Found")
+                return
+            data, mime = res
+            await self._send_http(
+                writer, 200, mime, data, head_only=head_only, cache="public, max-age=86400"
+            )
+            return
+
+        # Static web UI
+        if method not in ("GET", "HEAD"):
+            await self._send_http(writer, 405, "text/plain", b"Method Not Allowed")
+            return
+
+        rel_map = {
+            "/": "index.html",
+            "/index.html": "index.html",
+            "/stage": "stage.html",
+            "/stage.html": "stage.html",
+        }
+        rel = rel_map.get(path)
+        if rel is None and (path.startswith("/js/") or path.startswith("/styles/")):
+            rel = path.lstrip("/")
+
+        if rel:
+            candidate = (WEB_DIR / rel).resolve()
+            if str(candidate).startswith(str(WEB_DIR.resolve())) and candidate.is_file():
+                mime, _ = mimetypes.guess_type(str(candidate))
+                if candidate.suffix == ".js":
+                    mime = "application/javascript; charset=utf-8"
+                elif candidate.suffix == ".css":
+                    mime = "text/css; charset=utf-8"
+                elif candidate.suffix == ".html":
+                    mime = "text/html; charset=utf-8"
+                await self._send_http(
+                    writer,
+                    200,
+                    mime or "application/octet-stream",
+                    candidate.read_bytes(),
+                    head_only=head_only,
+                )
+                return
+
+        await self._send_http(writer, 404, "text/plain", b"Not Found")
+
+    async def _send_json(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        obj: dict[str, Any],
+        head_only: bool = False,
+    ) -> None:
+        data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        await self._send_http(writer, status, "application/json", data, head_only=head_only)
+
+    async def _send_http(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        content_type: str,
+        body: bytes,
+        head_only: bool = False,
+        cache: str = "no-store",
+    ) -> None:
+        reason = {
+            200: "OK",
+            400: "Bad Request",
+            404: "Not Found",
+            405: "Method Not Allowed",
+            413: "Payload Too Large",
+        }.get(status, "OK")
+        resp = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: {content_type}\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Cache-Control: {cache}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        writer.write(resp)
+        if not head_only:
+            writer.write(body)
+        await writer.drain()
+
+    async def _handle_ws(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        headers: dict[str, str],
+    ) -> None:
+        key = headers.get("sec-websocket-key")
+        if not key:
+            await self._send_http(writer, 400, "text/plain", b"Missing Sec-WebSocket-Key")
+            return
+        accept = compute_ws_accept(key)
+        resp = (
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        ).encode("ascii")
+        writer.write(resp)
+        await writer.drain()
+
+        client = WSClient(reader, writer)
+        self.ws_clients.add(client)
+        try:
+            await client.send_text(json.dumps(self.board.snapshot(), separators=(",", ":")))
+            while not client.closed:
+                msg = await client.recv_message()
+                if msg is None:
+                    break
+                await self._handle_ws_command(msg)
+        finally:
+            self.ws_clients.discard(client)
+            await client.close()
+
+    async def _send_to_device(self, frame: bytes) -> None:
+        w = self._active_device_writer
+        if w is None or w.is_closing():
+            return
+        try:
+            w.write(frame)
+            await w.drain()
+        except (ConnectionError, OSError):
+            pass
+
+    async def _handle_ws_command(self, raw: str) -> None:
+        try:
+            cmd = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(cmd, dict):
+            return
+        kind = cmd.get("type")
+        if kind == "set_tool":
+            ev = self.board.set_tool(
+                tool=cmd.get("tool"),
+                color=cmd.get("color"),
+                width=cmd.get("width"),
+            )
+            await self.broadcast([ev])
+            await self._send_to_device(pack_tool_frame(self.board.tool, self.board.color, self.board.width))
+        elif kind == "set_view":
+            patch = cmd.get("view") or {}
+            ev = self.board.update_view(patch)
+            await self.broadcast([ev])
+            if "template" in patch:
+                await self._send_to_device(pack_template_frame(self.board.view["template"]))
+        elif kind == "undo":
+            await self.broadcast(self.board.undo())
+            await self._send_to_device(bytes([MSG_CTRL_UNDO]))
+        elif kind == "redo":
+            await self.broadcast(self.board.redo())
+            await self._send_to_device(bytes([MSG_CTRL_REDO]))
+        elif kind == "clear":
+            await self.broadcast(self.board.clear_page())
+            await self._send_to_device(bytes([MSG_CTRL_CLEAR]))
+        elif kind == "page_next":
+            await self.broadcast(self.board.page_next())
+            await self._send_to_device(bytes([MSG_CTRL_PAGE_NEXT]))
+        elif kind == "page_prev":
+            await self.broadcast(self.board.page_prev())
+            await self._send_to_device(bytes([MSG_CTRL_PAGE_PREV]))
+        elif kind == "page_new":
+            await self.broadcast(self.board.page_new())
+            await self._send_to_device(bytes([MSG_CTRL_PAGE_NEW]))
+        elif kind == "page_goto":
+            await self.broadcast(self.board.switch_page(int(cmd.get("index", 0))))
+        elif kind == "page_duplicate":
+            idx = cmd.get("index")
+            await self.broadcast(self.board.duplicate_page(None if idx is None else int(idx)))
+        elif kind == "page_delete":
+            idx = cmd.get("index")
+            await self.broadcast(self.board.delete_page(None if idx is None else int(idx)))
+        elif kind == "clear_backdrop":
+            await self.broadcast(self.board.set_page_backdrop(None))
+        elif kind == "snap_stroke":
+            sid = int(cmd.get("id", 0))
+            pts = cmd.get("points") or []
+            await self.broadcast(self.board.snap_stroke(sid, pts))
+        elif kind == "local_pen":
+            phase_map = {
+                "near": MSG_PEN_NEAR,
+                "down": MSG_PEN_DOWN,
+                "move": MSG_PEN_MOVE,
+                "up": MSG_PEN_UP,
+                "leave": MSG_PEN_LEAVE,
+            }
+            mtype = phase_map.get(cmd.get("phase", ""))
+            if mtype is None:
+                return
+            flags = 0
+            if cmd.get("eraser"):
+                flags |= FLAG_ERASER
+            if cmd.get("laser"):
+                flags |= FLAG_BUTTON
+            events = self.board.handle_pen(
+                mtype,
+                float(cmd.get("x", 0.0)),
+                float(cmd.get("y", 0.0)),
+                float(cmd.get("p", 0.65)),
+                flags,
+                int(time.monotonic() * 1000),
+                count_device_event=False,
+            )
+            await self.broadcast(events)

@@ -1,0 +1,213 @@
+// Slate WebSocket state store & REST API client.
+
+export class SlateStore {
+  constructor() {
+    this.ws = null;
+    this.wsOpen = false;
+    this.session = { id: "", title: "Slate" };
+    this.device = { connected: false, name: "", width: 1860, height: 2480, shadow: true, events: 0, battery: null, charging: false };
+    this.tool = { tool: "pen", color: 0, width: 2.8 };
+    this.view = {
+      theme: "slate",
+      template: "blank",
+      rotation: 0,
+      dualBoard: false,
+      eraserMode: "stroke",
+      shapeAssist: false,
+      stageHoverDot: true,
+      crop: { top: 0, bottom: 0, left: 0, right: 0 },
+    };
+    this.pageIndex = 0;
+    this.pageCount = 1;
+    this.page = { id: 1, strokes: [], backdrop: null, canUndo: false, canRedo: false };
+    this.prevPage = null;
+    this.pages = [this.page];
+    this.activeStroke = null;
+    this.hover = null;
+    this.laserTrail = [];
+
+    this._listeners = new Map();
+  }
+
+  on(event, fn) {
+    if (!this._listeners.has(event)) this._listeners.set(event, new Set());
+    this._listeners.get(event).add(fn);
+    return () => this._listeners.get(event).delete(fn);
+  }
+
+  emit(event, detail) {
+    const set = this._listeners.get(event);
+    if (!set) return;
+    for (const fn of set) fn(detail);
+  }
+
+  send(obj) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(obj));
+    }
+  }
+
+  connect() {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${location.host}/ws`);
+    this.ws = ws;
+    ws.onopen = () => {
+      this.wsOpen = true;
+      this.emit("status");
+    };
+    ws.onclose = () => {
+      this.wsOpen = false;
+      this.emit("status");
+      setTimeout(() => this.connect(), 1000);
+    };
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      this._handle(msg);
+    };
+  }
+
+  _syncCurrentIntoPages() {
+    if (this.pages[this.pageIndex]) {
+      this.pages[this.pageIndex] = this.page;
+    }
+  }
+
+  _handle(msg) {
+    switch (msg.type) {
+      case "snapshot":
+        this.session = msg.session || this.session;
+        this.device = msg.device || this.device;
+        this.tool = msg.tool || this.tool;
+        this.view = { ...this.view, ...(msg.view || {}) };
+        this.pageIndex = msg.pageIndex || 0;
+        this.pageCount = msg.pageCount || 1;
+        this.page = msg.page;
+        this.prevPage = msg.prevPage || null;
+        this.pages = msg.pages || [this.page];
+        this.activeStroke = msg.activeStroke || null;
+        this.emit("snapshot");
+        break;
+      case "device":
+        this.device = msg.device;
+        this.emit("device");
+        break;
+      case "tool":
+        this.tool = msg.tool;
+        this.emit("tool");
+        break;
+      case "view":
+        this.view = { ...this.view, ...(msg.view || {}) };
+        this.emit("view");
+        break;
+      case "stroke_start":
+        this.activeStroke = msg.stroke;
+        this.hover = null;
+        this.emit("stroke_start", msg.stroke);
+        break;
+      case "stroke_pt":
+        if (this.activeStroke && this.activeStroke.id === msg.id) {
+          this.activeStroke.points.push(msg.pt);
+          this.emit("stroke_pt", this.activeStroke);
+        }
+        break;
+      case "stroke_end": {
+        let finished = null;
+        if (this.activeStroke && this.activeStroke.id === msg.id) {
+          finished = this.activeStroke;
+          this.page.strokes.push(finished);
+          this.activeStroke = null;
+          this._syncCurrentIntoPages();
+        }
+        this.page.canUndo = !!msg.canUndo;
+        this.page.canRedo = !!msg.canRedo;
+        this.emit("stroke_end", finished);
+        break;
+      }
+      case "erase_strokes": {
+        const drop = new Set(msg.ids || []);
+        this.page.strokes = this.page.strokes.filter(s => !drop.has(s.id));
+        this._syncCurrentIntoPages();
+        this.emit("ink_dirty");
+        break;
+      }
+      case "strokes_replaced":
+        this.page.strokes = msg.strokes || [];
+        this._syncCurrentIntoPages();
+        this.emit("ink_dirty");
+        break;
+      case "history":
+        this.page.canUndo = !!msg.canUndo;
+        this.page.canRedo = !!msg.canRedo;
+        this.emit("history");
+        break;
+      case "page_state":
+        this.pageIndex = msg.pageIndex;
+        this.pageCount = msg.pageCount;
+        this.page = msg.page;
+        this.prevPage = msg.prevPage || null;
+        if (msg.pages) this.pages = msg.pages;
+        this.activeStroke = null;
+        this.emit("page_state", { slideDir: msg.slideDir || 0 });
+        break;
+      case "hover": {
+        const now = performance.now();
+        this.hover = { x: msg.x, y: msg.y, eraser: !!msg.eraser, laser: !!msg.laser, ts: now };
+        if (msg.laser) {
+          this.laserTrail.push({ x: msg.x, y: msg.y, ts: now });
+          if (this.laserTrail.length > 96) this.laserTrail.shift();
+        }
+        break;
+      }
+      case "hover_leave":
+        this.hover = null;
+        break;
+    }
+  }
+
+  // REST helpers
+  async listSessions() {
+    const r = await fetch("/api/sessions");
+    return r.json();
+  }
+  async createSession(title = "") {
+    const r = await fetch("/api/sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title }),
+    });
+    return r.json();
+  }
+  async loadSession(id) {
+    const r = await fetch(`/api/sessions/${encodeURIComponent(id)}/load`, { method: "POST" });
+    return r.json();
+  }
+  async renameSession(id, title) {
+    const r = await fetch(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title }),
+    });
+    return r.json();
+  }
+  async deleteSession(id) {
+    const r = await fetch(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+    return r.json();
+  }
+  async uploadSlide(file) {
+    const r = await fetch("/api/upload-slide", {
+      method: "POST",
+      headers: { "X-Filename": file.name || "slide.png" },
+      body: file,
+    });
+    return r.json();
+  }
+  async uploadPdf(file) {
+    const r = await fetch("/api/upload-pdf", {
+      method: "POST",
+      headers: { "X-Filename": file.name || "slides.pdf" },
+      body: file,
+    });
+    return r.json();
+  }
+}

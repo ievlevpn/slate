@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Slate — Presenter Studio</title>
+<link rel="stylesheet" href="/styles/slate.css" />
+</head>
+<body data-theme="slate">
+
+<!-- Top-Left: Lecture Session & Scribe Status -->
+<div id="top-left" class="hud">
+  <button id="session-btn" class="pill" title="Lecture sessions">
+    <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="8" y1="4" x2="8" y2="20"/></svg>
+    <span id="session-title">Slate</span>
+  </button>
+
+  <div id="status-pill" class="pill">
+    <span id="status-dot" class="dot"></span>
+    <span id="status-title">Waiting for Scribe</span>
+    <span id="status-meta"></span>
+    <span id="battery-badge"></span>
+  </div>
+</div>
+
+<!-- Top-Right: Page Navigation & Audience Stage Popout -->
+<div id="top-right" class="hud">
+  <div id="page-pill" class="pill">
+    <button class="tb" id="btn-pages" title="Page thumbnails">
+      <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+    </button>
+    <button class="tb" id="btn-prev" title="Previous page (←)">
+      <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
+    </button>
+    <span id="page-label">1 / 1</span>
+    <button class="tb" id="btn-next" title="Next page (→)">
+      <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+    </button>
+    <button class="tb" id="btn-new-page" title="New blank page (N)">
+      <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+    </button>
+  </div>
+
+  <button id="stage-btn" class="pill" title="Open zero-chrome Audience Stage (/stage) to share in Zoom or OBS">
+    <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="18" x2="12" y2="21"/></svg>
+    <span>Stage</span>
+  </button>
+</div>
+
+<!-- Main Board Canvas Stage (Single or Dual-Board) -->
+<div id="stage">
+  <div id="boards-wrap">
+    <div id="ref-pane" class="board-pane ref-pane hidden">
+      <span id="ref-tag" class="pane-tag">Previous</span>
+      <canvas id="ref-bg"></canvas>
+      <canvas id="ref-ink"></canvas>
+    </div>
+    <div id="live-pane" class="board-pane live-pane">
+      <span id="live-tag" class="pane-tag">Live</span>
+      <canvas id="live-bg"></canvas>
+      <canvas id="live-ink"></canvas>
+      <canvas id="live-fx" class="fx-layer"></canvas>
+    </div>
+  </div>
+</div>
+
+<!-- Bottom Floating Dock -->
+<div id="toolbar" class="hud pill">
+  <button class="tb active" data-tool="pen" title="Pen (P)">
+    <svg viewBox="0 0 24 24"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/></svg>
+  </button>
+  <button class="tb" data-tool="marker" title="Marker">
+    <svg viewBox="0 0 24 24"><path d="M17 3l4 4L9 19l-5 1 1-5L17 3z"/><line x1="14" y1="6" x2="18" y2="10"/></svg>
+  </button>
+  <button class="tb" data-tool="pencil" title="Pencil">
+    <svg viewBox="0 0 24 24"><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+  </button>
+  <button class="tb" data-tool="highlighter" title="Highlighter">
+    <svg viewBox="0 0 24 24"><path d="M9 11l-6 6v3h9l3-3"/><path d="M22 12l-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg>
+  </button>
+  <button class="tb" data-tool="eraser" title="Eraser (E)">
+    <svg viewBox="0 0 24 24"><path d="M20 20H7L3 16a2 2 0 0 1 0-2.8L13.2 3a2 2 0 0 1 2.8 0l5 5a2 2 0 0 1 0 2.8L11.8 20"/></svg>
+  </button>
+
+  <div class="sep"></div>
+  <div class="swatches" id="swatches"></div>
+
+  <div class="width-dots" title="Stroke width">
+    <button class="wdot" data-width="1.9" title="Fine"><span style="width:4px;height:4px"></span></button>
+    <button class="wdot active" data-width="2.8" title="Medium"><span style="width:7px;height:7px"></span></button>
+    <button class="wdot" data-width="4.4" title="Bold"><span style="width:10px;height:10px"></span></button>
+  </div>
+
+  <div class="sep"></div>
+  <button class="tb" id="btn-undo" title="Undo (Cmd/Ctrl+Z)">
+    <svg viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
+  </button>
+  <button class="tb" id="btn-redo" title="Redo (Cmd/Ctrl+Shift+Z)">
+    <svg viewBox="0 0 24 24"><polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg>
+  </button>
+  <button class="tb" id="btn-clear" title="Clear current page (C)">
+    <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+  </button>
+
+  <div class="sep"></div>
+  <button class="tb" id="btn-dual" title="Dual-Board Sliding Blackboard (D)">
+    <svg viewBox="0 0 24 24"><rect x="3" y="4" width="8" height="16" rx="1.5"/><rect x="13" y="4" width="8" height="16" rx="1.5"/></svg>
+    <span>Dual</span>
+  </button>
+  <button class="tb" id="btn-theme" title="Cycle theme (B/G/M/W)">
+    <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" opacity="0.35"/></svg>
+    <span>Slate</span>
+  </button>
+  <button class="tb" id="btn-template" title="Cycle ruling (T)">
+    <svg viewBox="0 0 24 24"><line x1="3" y1="7" x2="21" y2="7"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="17" x2="21" y2="17"/></svg>
+    <span>Blank</span>
+  </button>
+  <button class="tb" id="btn-rotate" title="Rotate 90° (R)">
+    <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><polyline points="21 3 21 8 16 8"/></svg>
+  </button>
+  <button class="tb" id="btn-backdrop" title="Import PDF slides or image (or drag & drop)">
+    <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><polyline points="21 15 16 10 5 20"/></svg>
+    <span>Slide</span>
+  </button>
+
+  <div class="sep"></div>
+  <button class="tb" id="btn-settings" title="Board settings, eraser & Kindle margin crop">
+    <svg viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+  </button>
+  <button class="tb" id="btn-export" title="Export PNG, SVG, or Multi-Page PDF">
+    <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+  </button>
+  <button class="tb" id="btn-present" title="Hide controls (H) · Shortcuts (?)">
+    <svg viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+  </button>
+</div>
+
+<!-- Pages Thumbnail Drawer -->
+<aside id="pages-drawer" class="drawer pill closed hud">
+  <div class="drawer-header">
+    <span>Pages</span>
+    <div style="display:flex;gap:4px">
+      <button class="mini-btn" id="btn-drawer-new-page">+ New</button>
+      <button class="mini-btn" id="btn-close-pages">×</button>
+    </div>
+  </div>
+  <div id="pages-list" class="drawer-list"></div>
+</aside>
+
+<!-- Sessions Drawer -->
+<aside id="sessions-drawer" class="drawer pill closed hud">
+  <div class="drawer-header">
+    <span>Lectures</span>
+    <div style="display:flex;gap:4px">
+      <button class="primary-btn" id="btn-new-session" style="height:24px;padding:0 9px;font-size:11.5px">+ New</button>
+      <button class="mini-btn" id="btn-close-sessions">×</button>
+    </div>
+  </div>
+  <div id="sessions-list" class="drawer-list"></div>
+</aside>
+
+<!-- Settings & Safe Margin Crop Popover -->
+<div id="settings-popover" class="popover pill closed hud">
+  <div class="pop-title">Pen &amp; Board</div>
+  <div class="pop-row">
+    <span>Eraser Mode</span>
+    <div class="seg">
+      <button class="active" data-eraser-mode="stroke">Stroke</button>
+      <button data-eraser-mode="precision">Precision</button>
+    </div>
+  </div>
+  <label class="pop-row" style="cursor:pointer">
+    <span>Shape Assist (lines, circles, boxes)</span>
+    <input type="checkbox" id="chk-shape" />
+  </label>
+  <label class="pop-row" style="cursor:pointer">
+    <span>Show hover dot on /stage</span>
+    <input type="checkbox" id="chk-stage-hover" checked />
+  </label>
+
+  <div class="pop-title" style="margin-top:4px">Kindle Toolbar Crop (Safe Margin)</div>
+  <div class="range-row"><span>Top</span><input type="range" id="crop-top" min="0" max="20" value="0" /><span id="crop-top-val">0%</span></div>
+  <div class="range-row"><span>Bottom</span><input type="range" id="crop-bottom" min="0" max="20" value="0" /><span id="crop-bottom-val">0%</span></div>
+  <div class="range-row"><span>Left</span><input type="range" id="crop-left" min="0" max="20" value="0" /><span id="crop-left-val">0%</span></div>
+  <div class="range-row"><span>Right</span><input type="range" id="crop-right" min="0" max="20" value="0" /><span id="crop-right-val">0%</span></div>
+</div>
+
+<!-- Export Popover -->
+<div id="export-popover" class="popover pill closed hud">
+  <div class="pop-title">Export Lecture</div>
+  <button class="tb pop-action" id="act-export-pdf">Full Deck PDF (all pages)</button>
+  <button class="tb pop-action" id="act-export-svg">Current Page SVG (vector)</button>
+  <button class="tb pop-action" id="act-export-png">Current Page PNG (HiDPI)</button>
+</div>
+
+<!-- Shortcuts Modal -->
+<div id="shortcuts-modal" class="closed">
+  <div class="modal-card pill">
+    <div class="modal-head">
+      <h2>Keyboard Shortcuts</h2>
+      <button class="tb" id="btn-close-shortcuts">×</button>
+    </div>
+    <div class="shortcut-grid">
+      <div class="sc-row"><span>Dual-Board mode</span><kbd>D</kbd></div>
+      <div class="sc-row"><span>Hide controls</span><kbd>H</kbd></div>
+      <div class="sc-row"><span>Slate / Chalk / Midnight / Paper</span><kbd>B G M W</kbd></div>
+      <div class="sc-row"><span>Chalk colors 1–5</span><kbd>1–5</kbd></div>
+      <div class="sc-row"><span>Previous / Next page</span><kbd>← →</kbd></div>
+      <div class="sc-row"><span>New blank page</span><kbd>N</kbd></div>
+      <div class="sc-row"><span>Undo / Redo</span><kbd>⌘Z / ⇧⌘Z</kbd></div>
+      <div class="sc-row"><span>Clear page</span><kbd>C</kbd></div>
+      <div class="sc-row"><span>Rotate 90°</span><kbd>R</kbd></div>
+      <div class="sc-row"><span>Grid template</span><kbd>T</kbd></div>
+      <div class="sc-row"><span>Pen / Eraser</span><kbd>P / E</kbd></div>
+      <div class="sc-row"><span>Mouse laser pointer</span><kbd>Hold L</kbd></div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="pill"></div>
+
+<!-- Whisper-quiet Welcome Card (vanishes as soon as Scribe connects or you draw) -->
+<div id="welcome-card" class="pill hidden">
+  <h1>Ready for your Kindle Scribe</h1>
+  <p>Run <code>./bin/slate</code> on your laptop, or launch directly from your Scribe:</p>
+  <div class="connect-box">
+    <code id="welcome-cmd">sh /mnt/us/slate/launch-slate.sh 127.0.0.1:9876</code>
+    <button class="mini-btn" id="btn-copy-cmd">Copy</button>
+  </div>
+  <div class="welcome-tips">
+    <span>Draw with mouse to try</span>
+    <span>·</span>
+    <span>Drop a PDF for slides</span>
+    <span>·</span>
+    <span>Press <kbd>?</kbd> for shortcuts</span>
+  </div>
+</div>
+
+<div id="drop-overlay">
+  <span>Drop PDF slide deck or image</span>
+  <small>Multi-page PDFs automatically create one Slate page per slide</small>
+</div>
+<input id="file-input" type="file" accept="image/*,application/pdf" />
+
+<script type="module" src="/js/presenter_ui.js"></script>
+</body>
+</html>

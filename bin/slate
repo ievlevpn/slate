@@ -1,0 +1,402 @@
+#!/usr/bin/env bash
+# One-command launcher & setup wizard for Slate (Laptop <-> Kindle Scribe).
+#
+# Usage:
+#   ./bin/slate               Start Slate (auto-discovers Scribe or runs first-time setup)
+#   ./bin/slate setup         Configure/change your Kindle Scribe SSH target & transport
+#   ./bin/slate deploy        Copy slate-kindle to /mnt/us/slate/ (builds via Docker if needed)
+#   ./bin/slate --shadow      Backup Shadow Mode (stream underneath Kindle Notebook / Zotero)
+#   ./bin/slate --usb         Route strokes over USB networking (192.168.15.201)
+#   ./bin/slate --tailscale   Route strokes over Tailscale SOCKS5h
+#   ./bin/slate --kindle H    Target a specific Scribe SSH host (e.g. root@192.168.15.244)
+#   ./bin/slate stop          Stop Slate on both Kindle and laptop
+#   ./bin/slate demo          Run local simulator demo without a Kindle
+
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
+CONFIG_DIR="${SLATE_DATA_DIR:-$HOME/.slate}"
+CONFIG_FILE="$CONFIG_DIR/config"
+
+# Load saved user preferences (if any) before applying env/CLI overrides
+SAVED_KINDLE=""
+SAVED_MODE=""
+SAVED_NAME=""
+if [[ -f "$CONFIG_FILE" ]]; then
+    while IFS='=' read -r k v; do
+        case "$k" in
+            SLATE_KINDLE) SAVED_KINDLE="$v" ;;
+            SLATE_MODE)   SAVED_MODE="$v" ;;
+            SLATE_NAME)   SAVED_NAME="$v" ;;
+        esac
+    done < "$CONFIG_FILE"
+fi
+
+KINDLE_HOST="${SLATE_KINDLE:-$SAVED_KINDLE}"
+MODE="${SLATE_MODE:-${SAVED_MODE:-lan}}"
+DEVICE_NAME="${SLATE_NAME:-$SAVED_NAME}"
+TCP_PORT="${SLATE_TCP_PORT:-9876}"
+HTTP_PORT="${SLATE_HTTP_PORT:-9877}"
+DISCONNECT_TIMEOUT="${SLATE_TIMEOUT:-20}"
+IDLE_TIMEOUT="${SLATE_IDLE_TIMEOUT:-1200}"
+
+CMD="start"
+OPEN_BROWSER=1
+FORCE_REBUILD=0
+MODE_EXPLICIT=0
+EXTRA_KINDLE_ARGS=()
+
+if [[ $# -gt 0 ]]; then
+    case "$1" in
+        start|stop|deploy|demo|setup|help|-h|--help)
+            CMD="$1"
+            shift
+            ;;
+    esac
+fi
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --kindle) KINDLE_HOST="$2"; shift 2 ;;
+        --tcp-port) TCP_PORT="$2"; shift 2 ;;
+        --http-port) HTTP_PORT="$2"; shift 2 ;;
+        --name) DEVICE_NAME="$2"; shift 2 ;;
+        --timeout) DISCONNECT_TIMEOUT="$2"; shift 2 ;;
+        --idle-timeout) IDLE_TIMEOUT="$2"; shift 2 ;;
+        --tailscale) MODE="tailscale"; MODE_EXPLICIT=1; shift ;;
+        --usb) MODE="usb"; MODE_EXPLICIT=1; shift ;;
+        --lan) MODE="lan"; MODE_EXPLICIT=1; shift ;;
+        --rebuild) FORCE_REBUILD=1; shift ;;
+        --no-open) OPEN_BROWSER=0; shift ;;
+        --) shift; EXTRA_KINDLE_ARGS+=("$@"); break ;;
+        *) EXTRA_KINDLE_ARGS+=("$1"); shift ;;
+    esac
+done
+
+tailscale_bin() {
+    if command -v tailscale >/dev/null 2>&1; then
+        echo "tailscale"
+    elif [[ -x "/Applications/Tailscale.app/Contents/MacOS/Tailscale" ]]; then
+        echo "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+    fi
+}
+
+usb_kindle_reachable() {
+    # Fast non-blocking check for Kindle USB networking (192.168.15.244)
+    ping -c 1 -W 1 192.168.15.244 >/dev/null 2>&1
+}
+
+discover_tailscale_scribes() {
+    local ts
+    ts="$(tailscale_bin)"
+    [[ -z "$ts" ]] && return 0
+    "$ts" status 2>/dev/null \
+        | awk '$0 !~ /offline/ && tolower($2) ~ /(scribe|kindle)/ { print $2 }'
+}
+
+save_config() {
+    mkdir -p "$CONFIG_DIR"
+    {
+        echo "SLATE_KINDLE=$KINDLE_HOST"
+        echo "SLATE_MODE=$MODE"
+        echo "SLATE_NAME=$DEVICE_NAME"
+    } > "$CONFIG_FILE"
+    echo "[slate] saved config to $CONFIG_FILE"
+}
+
+run_setup_wizard() {
+    echo ""
+    echo "Slate — First-Time Kindle Scribe Setup"
+    echo "======================================"
+    echo ""
+
+    local discovered=()
+    if usb_kindle_reachable; then
+        discovered+=("root@192.168.15.244 (USB networking)")
+    fi
+    while IFS= read -r host; do
+        [[ -n "$host" ]] && discovered+=("root@$host (Tailscale)")
+    done < <(discover_tailscale_scribes)
+
+    if [[ ${#discovered[@]} -gt 0 ]]; then
+        echo "Detected online Kindle device(s):"
+        local i=1
+        for item in "${discovered[@]}"; do
+            echo "  $i) $item"
+            i=$((i + 1))
+        done
+        echo "  $i) Enter SSH host manually"
+        echo ""
+        local choice=""
+        read -r -p "Choose device [1]: " choice
+        choice="${choice:-1}"
+        if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#discovered[@]} )); then
+            local picked="${discovered[$((choice - 1))]}"
+            KINDLE_HOST="${picked%% *}"
+            if [[ "$picked" == *"(USB"* ]]; then
+                MODE="usb"
+            else
+                MODE="lan"
+            fi
+        fi
+    fi
+
+    if [[ -z "$KINDLE_HOST" ]]; then
+        echo "Enter your Kindle Scribe SSH destination:"
+        echo "  - USB networking:  root@192.168.15.244"
+        echo "  - Wi-Fi LAN:       root@192.168.1.x"
+        echo "  - Tailscale:       root@<scribe-hostname>"
+        read -r -p "Kindle SSH host: " KINDLE_HOST
+    fi
+    if [[ -z "$KINDLE_HOST" ]]; then
+        echo "[slate] setup cancelled (no host provided)." >&2
+        exit 1
+    fi
+
+    local default_mode="$MODE"
+    read -r -p "Stroke transport — lan / usb / tailscale [$default_mode]: " ans_mode
+    MODE="${ans_mode:-$default_mode}"
+
+    local default_name="${DEVICE_NAME:-Kindle Scribe}"
+    if [[ "$KINDLE_HOST" == *colorsoft* && -z "$DEVICE_NAME" ]]; then
+        default_name="Kindle Scribe Colorsoft"
+    fi
+    read -r -p "Display label shown in Studio [$default_name]: " ans_name
+    DEVICE_NAME="${ans_name:-$default_name}"
+
+    save_config
+    echo ""
+}
+
+resolve_kindle_host() {
+    if [[ -n "$KINDLE_HOST" ]]; then
+        [[ -z "$DEVICE_NAME" ]] && DEVICE_NAME="Kindle Scribe"
+        return
+    fi
+
+    if [[ "$MODE" == "usb" ]]; then
+        KINDLE_HOST="root@192.168.15.244"
+        [[ -z "$DEVICE_NAME" ]] && DEVICE_NAME="Kindle Scribe"
+        return
+    fi
+
+    # 1. Prefer plugged-in USB Scribe automatically
+    if usb_kindle_reachable; then
+        KINDLE_HOST="root@192.168.15.244"
+        [[ "$MODE_EXPLICIT" -eq 0 ]] && MODE="usb"
+        [[ -z "$DEVICE_NAME" ]] && DEVICE_NAME="Kindle Scribe"
+        return
+    fi
+
+    # 2. Auto-discover any online Kindle/Scribe peer on Tailscale
+    local ts_hosts=()
+    while IFS= read -r h; do
+        [[ -n "$h" ]] && ts_hosts+=("$h")
+    done < <(discover_tailscale_scribes)
+
+    if [[ ${#ts_hosts[@]} -eq 1 ]]; then
+        KINDLE_HOST="root@${ts_hosts[0]}"
+        if [[ -z "$DEVICE_NAME" ]]; then
+            if [[ "${ts_hosts[0]}" == *colorsoft* ]]; then DEVICE_NAME="Kindle Scribe Colorsoft"
+            else DEVICE_NAME="Kindle Scribe"; fi
+        fi
+        return
+    fi
+
+    # 3. Interactive first-run setup when nothing is saved or multiple devices exist
+    if [[ -t 0 ]]; then
+        run_setup_wizard
+        return
+    fi
+
+    echo "[slate] no Kindle configured or auto-discovered. Run './bin/slate setup' or pass '--kindle root@<host>'." >&2
+    exit 1
+}
+
+detect_target_ip() {
+    case "$MODE" in
+        usb)
+            echo "192.168.15.201"
+            ;;
+        tailscale)
+            local ts
+            ts="$(tailscale_bin)"
+            if [[ -z "$ts" ]]; then
+                echo "[slate] error: tailscale CLI not found" >&2
+                return 1
+            fi
+            "$ts" ip -4 | head -n 1
+            ;;
+        lan)
+            local ip=""
+            if command -v ipconfig >/dev/null 2>&1; then
+                ip="$(ipconfig getifaddr en0 2>/dev/null || true)"
+                [[ -z "$ip" ]] && ip="$(ipconfig getifaddr en1 2>/dev/null || true)"
+            fi
+            if [[ -z "$ip" ]]; then
+                ip="$(uv run python -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.connect(("8.8.8.8",80)); print(s.getsockname()[0]); s.close()' 2>/dev/null || echo 127.0.0.1)"
+            fi
+            echo "$ip"
+            ;;
+    esac
+}
+
+ensure_kindle_binary_local() {
+    if [[ "$FORCE_REBUILD" -eq 1 || ! -x "$ROOT/kindle/slate-kindle" ]]; then
+        echo "[slate] cross-compiling kindle/slate-kindle..."
+        make -C "$ROOT/kindle" kindle
+    fi
+}
+
+deploy_to_kindle() {
+    ensure_kindle_binary_local
+    echo "[slate] deploying to $KINDLE_HOST:/mnt/us/slate/..."
+    ssh -o ConnectTimeout=8 "$KINDLE_HOST" 'mkdir -p /mnt/us/slate'
+    COPYFILE_DISABLE=1 tar -C "$ROOT/kindle" -cf - slate-kindle launch-slate.sh \
+        | ssh "$KINDLE_HOST" 'rm -f /mnt/us/slate/._* && tar -C /mnt/us/slate -xf -'
+    echo "[slate] deployed to $KINDLE_HOST."
+}
+
+stop_remote() {
+    local host="$1"
+    ssh -o ConnectTimeout=5 "$host" \
+        'killall slate-kindle 2>/dev/null || true; /tmp/slate-kindle --reset-wet-ink 2>/dev/null || true; lipc-set-prop com.lab126.powerd preventScreenSaver 0 >/dev/null 2>&1 || true' \
+        2>/dev/null || true
+}
+
+open_url() {
+    local url="$1"
+    if command -v open >/dev/null 2>&1; then
+        open "$url"
+    elif command -v xdg-open >/dev/null 2>&1; then
+        xdg-open "$url" >/dev/null 2>&1 &
+    fi
+}
+
+case "$CMD" in
+    help|-h|--help)
+        sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+        exit 0
+        ;;
+
+    setup)
+        KINDLE_HOST=""
+        run_setup_wizard
+        if [[ -t 0 ]]; then
+            read -r -p "Deploy slate-kindle to $KINDLE_HOST now? [Y/n]: " do_dep
+            if [[ ! "$do_dep" =~ ^[Nn]$ ]]; then
+                deploy_to_kindle
+            fi
+        fi
+        exit 0
+        ;;
+
+    stop)
+        if [[ -n "$KINDLE_HOST" ]]; then
+            echo "[slate] stopping Kindle streamer on $KINDLE_HOST..."
+            stop_remote "$KINDLE_HOST"
+        else
+            resolve_kindle_host || true
+            [[ -n "$KINDLE_HOST" ]] && stop_remote "$KINDLE_HOST"
+        fi
+        echo "[slate] stopping local slate_server.py (if running)..."
+        pkill -f "server/slate_server.py" 2>/dev/null || true
+        echo "[slate] stopped."
+        exit 0
+        ;;
+
+    deploy)
+        resolve_kindle_host
+        deploy_to_kindle
+        exit 0
+        ;;
+
+    demo)
+        make -C "$ROOT/kindle" sim >/dev/null
+        SERVER_PID=""
+        cleanup_demo() {
+            [[ -n "$SERVER_PID" ]] && kill "$SERVER_PID" 2>/dev/null || true
+        }
+        trap cleanup_demo EXIT INT TERM
+        uv run python "$ROOT/server/slate_server.py" --no-persist --tcp-port "$TCP_PORT" --http-port "$HTTP_PORT" &
+        SERVER_PID=$!
+        for _ in $(seq 1 30); do
+            curl -sf "http://127.0.0.1:$HTTP_PORT/health" >/dev/null && break
+            sleep 0.1
+        done
+        [[ "$OPEN_BROWSER" -eq 1 ]] && open_url "http://127.0.0.1:$HTTP_PORT"
+        sleep 0.5
+        "$ROOT/kindle/slate-sim" --port "$TCP_PORT" --demo
+        echo "[slate] demo finished — press Ctrl+C to stop server."
+        wait "$SERVER_PID"
+        exit 0
+        ;;
+esac
+
+resolve_kindle_host
+[[ -z "$DEVICE_NAME" ]] && DEVICE_NAME="Kindle Scribe"
+
+TARGET_IP="$(detect_target_ip)"
+if [[ -z "$TARGET_IP" ]]; then
+    echo "[slate] error: could not determine laptop IP for mode '$MODE'" >&2
+    exit 1
+fi
+
+# First-time convenience: if /mnt/us/slate/slate-kindle isn't on the Kindle yet, deploy automatically!
+if ! ssh -o ConnectTimeout=8 "$KINDLE_HOST" 'test -f /mnt/us/slate/slate-kindle && test -f /mnt/us/slate/launch-slate.sh' 2>/dev/null; then
+    echo "[slate] first connection to $KINDLE_HOST — installing /mnt/us/slate/..."
+    deploy_to_kindle
+fi
+
+SERVER_PID=""
+SSH_PID=""
+CLEANED=0
+
+cleanup() {
+    if [[ "$CLEANED" -eq 1 ]]; then return; fi
+    CLEANED=1
+    echo ""
+    echo "[slate] shutting down..."
+    [[ -n "$SSH_PID" ]] && kill "$SSH_PID" 2>/dev/null || true
+    stop_remote "$KINDLE_HOST"
+    [[ -n "$SERVER_PID" ]] && kill "$SERVER_PID" 2>/dev/null || true
+    echo "[slate] stopped cleanly."
+}
+trap cleanup EXIT INT TERM
+
+echo "[slate] starting laptop server..."
+echo "  Presenter Studio: http://127.0.0.1:$HTTP_PORT/"
+echo "  Audience Stage:   http://127.0.0.1:$HTTP_PORT/stage"
+uv run python "$ROOT/server/slate_server.py" \
+    --tcp-host 0.0.0.0 --tcp-port "$TCP_PORT" \
+    --http-host 127.0.0.1 --http-port "$HTTP_PORT" &
+SERVER_PID=$!
+
+for _ in $(seq 1 40); do
+    curl -sf "http://127.0.0.1:$HTTP_PORT/health" >/dev/null && break
+    sleep 0.1
+done
+
+[[ "$OPEN_BROWSER" -eq 1 ]] && open_url "http://127.0.0.1:$HTTP_PORT"
+
+echo "[slate] connecting $KINDLE_HOST ($DEVICE_NAME) -> $TARGET_IP:$TCP_PORT"
+echo "[slate] battery guards: disconnect=${DISCONNECT_TIMEOUT}s, idle=${IDLE_TIMEOUT}s"
+REMOTE_ARGS=(
+    "$TARGET_IP:$TCP_PORT"
+    "--name" "$DEVICE_NAME"
+    "--disconnect-timeout" "$DISCONNECT_TIMEOUT"
+    "--idle-timeout" "$IDLE_TIMEOUT"
+)
+if [[ ${#EXTRA_KINDLE_ARGS[@]} -gt 0 ]]; then
+    REMOTE_ARGS+=("${EXTRA_KINDLE_ARGS[@]}")
+fi
+
+REMOTE_CMD="killall slate-kindle 2>/dev/null || true; exec sh /mnt/us/slate/launch-slate.sh"
+for arg in "${REMOTE_ARGS[@]}"; do
+    REMOTE_CMD+=" $(printf '%q' "$arg")"
+done
+
+echo "[slate] live! Press Ctrl+C here (or X / power button on Kindle) to stop."
+ssh -o ConnectTimeout=8 -o ServerAliveInterval=10 "$KINDLE_HOST" "$REMOTE_CMD" &
+SSH_PID=$!
+wait "$SSH_PID" || true

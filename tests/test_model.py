@@ -1,0 +1,90 @@
+"""Unit tests for BoardState: precision eraser, crop margins, shape snap, dual-board pages."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "server"))
+
+import slate_server as ss  # noqa: E402
+
+
+class ModelFeatureTests(unittest.TestCase):
+    def test_precision_eraser_splits_stroke_and_undoes_atomically(self) -> None:
+        b = ss.BoardState()
+        b.update_view({"eraserMode": "precision"})
+
+        # Draw a long horizontal stroke from x=0.10 to x=0.90 at y=0.50 (41 points)
+        b.handle_pen(ss.MSG_PEN_DOWN, 0.10, 0.50, 0.7, 0, 1)
+        for i in range(1, 41):
+            x = 0.10 + 0.80 * (i / 40.0)
+            b.handle_pen(ss.MSG_PEN_MOVE, x, 0.50, 0.7, 0, i + 1)
+        b.handle_pen(ss.MSG_PEN_UP, 0.90, 0.50, 0.0, 0, 50)
+        self.assertEqual(len(b.page.strokes), 1)
+
+        # Erase right in the middle (0.50, 0.50) -> splits into 2 surviving segments!
+        b.handle_pen(ss.MSG_PEN_DOWN, 0.50, 0.50, 0.5, ss.FLAG_ERASER, 60)
+        b.handle_pen(ss.MSG_PEN_UP, 0.50, 0.50, 0.0, ss.FLAG_ERASER, 70)
+        self.assertEqual(len(b.page.strokes), 2)
+
+        # Undo restores original single stroke; redo restores the split!
+        b.undo()
+        self.assertEqual(len(b.page.strokes), 1)
+        b.redo()
+        self.assertEqual(len(b.page.strokes), 2)
+
+    def test_safe_margin_crop_ignores_kindle_toolbar_taps(self) -> None:
+        b = ss.BoardState()
+        b.update_view({"crop": {"top": 0.08}})
+
+        # Tap in top toolbar strip (y=0.03) from Kindle device -> ignored
+        b.handle_pen(ss.MSG_PEN_DOWN, 0.50, 0.03, 0.8, 0, 10, count_device_event=True)
+        b.handle_pen(ss.MSG_PEN_MOVE, 0.52, 0.04, 0.8, 0, 20, count_device_event=True)
+        b.handle_pen(ss.MSG_PEN_UP, 0.52, 0.04, 0.0, 0, 30, count_device_event=True)
+        self.assertEqual(len(b.page.strokes), 0)
+
+        # Write in main writing area (y=0.30) -> recorded normally
+        b.handle_pen(ss.MSG_PEN_DOWN, 0.30, 0.30, 0.8, 0, 40, count_device_event=True)
+        b.handle_pen(ss.MSG_PEN_MOVE, 0.40, 0.35, 0.8, 0, 50, count_device_event=True)
+        b.handle_pen(ss.MSG_PEN_UP, 0.40, 0.35, 0.0, 0, 60, count_device_event=True)
+        self.assertEqual(len(b.page.strokes), 1)
+
+    def test_shape_snap_and_page_operations(self) -> None:
+        b = ss.BoardState()
+        b.handle_pen(ss.MSG_PEN_DOWN, 0.1, 0.1, 0.7, 0, 1)
+        b.handle_pen(ss.MSG_PEN_MOVE, 0.9, 0.12, 0.7, 0, 2)
+        b.handle_pen(ss.MSG_PEN_UP, 0.9, 0.12, 0.0, 0, 3)
+        sid = b.page.strokes[0]["id"]
+
+        b.snap_stroke(sid, [[0.1, 0.1, 0.7], [0.9, 0.1, 0.7]])
+        self.assertTrue(b.page.strokes[0].get("snapped"))
+        self.assertEqual(b.page.strokes[0]["points"][-1][1], 0.1)
+
+        # Dual-board prev_page tracks previous page cleanly
+        self.assertIsNone(b.prev_page)
+        b.duplicate_page()
+        self.assertEqual(len(b.pages), 2)
+        self.assertEqual(b.current_index, 1)
+        self.assertIsNotNone(b.prev_page)
+        self.assertEqual(len(b.page.strokes), 1)
+
+        b.delete_page(1)
+        self.assertEqual(len(b.pages), 1)
+        self.assertEqual(b.current_index, 0)
+
+    def test_side_button_while_writing_highlights(self) -> None:
+        b = ss.BoardState()
+        # Default tool is pen (color 0); holding side button while writing creates gold highlighter
+        b.handle_pen(ss.MSG_PEN_DOWN, 0.2, 0.5, 0.6, ss.FLAG_BUTTON, 10)
+        b.handle_pen(ss.MSG_PEN_MOVE, 0.6, 0.5, 0.6, ss.FLAG_BUTTON, 20)
+        b.handle_pen(ss.MSG_PEN_UP, 0.6, 0.5, 0.0, ss.FLAG_BUTTON, 30)
+        self.assertEqual(len(b.page.strokes), 1)
+        self.assertEqual(b.page.strokes[0]["tool"], "highlighter")
+        self.assertEqual(b.page.strokes[0]["color"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

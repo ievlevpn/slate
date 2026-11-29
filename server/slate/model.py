@@ -1,0 +1,737 @@
+"""Authoritative multi-page board model, history, erasers, crop filter, and view state."""
+
+from __future__ import annotations
+
+import copy
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from .protocol import (
+    FLAG_BUTTON,
+    FLAG_ERASER,
+    MSG_PEN_DOWN,
+    MSG_PEN_LEAVE,
+    MSG_PEN_MOVE,
+    MSG_PEN_NEAR,
+    MSG_PEN_UP,
+)
+
+VALID_THEMES = ("slate", "chalkboard", "midnight", "paper")
+VALID_TEMPLATES = ("blank", "ruled", "dots", "graph")
+
+
+def _dist_point_to_segment_sq(
+    px: float, py: float, ax: float, ay: float, bx: float, by: float
+) -> float:
+    dx = bx - ax
+    dy = by - ay
+    len_sq = dx * dx + dy * dy
+    if len_sq <= 1e-12:
+        return (px - ax) ** 2 + (py - ay) ** 2
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / len_sq))
+    cx = ax + t * dx
+    cy = ay + t * dy
+    return (px - cx) ** 2 + (py - cy) ** 2
+
+
+def _stroke_hit_test(stroke: dict[str, Any], x: float, y: float, radius: float) -> bool:
+    pts = stroke.get("points") or []
+    if not pts:
+        return False
+    r_sq = radius * radius
+    if len(pts) == 1:
+        return (pts[0][0] - x) ** 2 + (pts[0][1] - y) ** 2 <= r_sq
+    for i in range(len(pts) - 1):
+        if _dist_point_to_segment_sq(x, y, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) <= r_sq:
+            return True
+    return False
+
+
+def _split_stroke_by_eraser(
+    stroke: dict[str, Any], x: float, y: float, radius: float
+) -> list[list[list[float]]] | None:
+    """Return surviving point runs after removing points within `radius` of (x, y).
+
+    Returns None if the stroke is untouched.
+    """
+    pts = stroke.get("points") or []
+    if not pts:
+        return None
+    if not _stroke_hit_test(stroke, x, y, radius):
+        return None
+
+    r_sq = radius * radius
+    runs: list[list[list[float]]] = []
+    current: list[list[float]] = []
+
+    for i, pt in enumerate(pts):
+        inside = (pt[0] - x) ** 2 + (pt[1] - y) ** 2 <= r_sq
+        if inside:
+            if len(current) >= 2:
+                runs.append(current)
+            current = []
+        else:
+            # Also break if the segment connecting previous kept point to pt crossed the eraser
+            if current and _dist_point_to_segment_sq(x, y, current[-1][0], current[-1][1], pt[0], pt[1]) <= r_sq:
+                if len(current) >= 2:
+                    runs.append(current)
+                current = [pt]
+            else:
+                current.append(pt)
+    if len(current) >= 2 or (len(pts) == 1 and len(current) == 1):
+        runs.append(current)
+    return runs
+
+
+def default_view_settings() -> dict[str, Any]:
+    return {
+        "theme": "slate",
+        "template": "blank",
+        "rotation": 0,
+        "dualBoard": False,
+        "eraserMode": "stroke",
+        "shapeAssist": False,
+        "stageHoverDot": True,
+        "crop": {"top": 0.0, "bottom": 0.0, "left": 0.0, "right": 0.0},
+    }
+
+
+@dataclass
+class Page:
+    page_id: int
+    strokes: list[dict[str, Any]] = field(default_factory=list)
+    backdrop: str | None = None
+    undo_stack: list[dict[str, Any]] = field(default_factory=list)
+    redo_stack: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "id": self.page_id,
+            "strokes": self.strokes,
+            "backdrop": self.backdrop,
+            "canUndo": len(self.undo_stack) > 0,
+            "canRedo": len(self.redo_stack) > 0,
+        }
+
+    def to_storage(self) -> dict[str, Any]:
+        return {
+            "id": self.page_id,
+            "strokes": self.strokes,
+            "backdrop": self.backdrop,
+        }
+
+
+class BoardState:
+    """Authoritative multi-page lecture state synced across Presenter and Stage."""
+
+    def __init__(self, session_id: str | None = None, title: str | None = None) -> None:
+        now = int(time.time())
+        self.session_id: str = session_id or time.strftime("lec-%Y%m%d-%H%M%S")
+        self.title: str = title or time.strftime("Lecture — %b %d, %H:%M")
+        self.created_at: int = now
+        self.updated_at: int = now
+
+        self._next_page_id = 1
+        self._next_stroke_id = 1
+        self.pages: list[Page] = [self._make_page()]
+        self.current_index: int = 0
+
+        self.tool: str = "pen"
+        self.color: int = 0
+        self.width: float = 2.8
+        self.eraser_radius: float = 0.018
+
+        self.view: dict[str, Any] = default_view_settings()
+
+        self.active_stroke: dict[str, Any] | None = None
+        self.active_erasing: bool = False
+        self._ignored_stroke: bool = False
+        self._erase_before_strokes: list[dict[str, Any]] | None = None
+        self._erase_mutated: bool = False
+
+        self.device: dict[str, Any] = {
+            "connected": False,
+            "name": "",
+            "width": 1860,
+            "height": 2480,
+            "maxPressure": 4095,
+            "shadow": True,
+            "events": 0,
+            "battery": None,
+            "charging": False,
+            "rssi": None,
+        }
+        self.dirty: bool = False
+
+    def _touch(self) -> None:
+        self.updated_at = int(time.time())
+        self.dirty = True
+
+    def _make_page(self, backdrop: str | None = None) -> Page:
+        p = Page(page_id=self._next_page_id, backdrop=backdrop)
+        self._next_page_id += 1
+        return p
+
+    @property
+    def page(self) -> Page:
+        return self.pages[self.current_index]
+
+    @property
+    def prev_page(self) -> Page | None:
+        if self.current_index > 0:
+            return self.pages[self.current_index - 1]
+        return None
+
+    def _in_crop_margin(self, x: float, y: float) -> bool:
+        crop = self.view.get("crop") or {}
+        top = float(crop.get("top", 0.0))
+        bottom = float(crop.get("bottom", 0.0))
+        left = float(crop.get("left", 0.0))
+        right = float(crop.get("right", 0.0))
+        return y < top or y > (1.0 - bottom) or x < left or x > (1.0 - right)
+
+    def to_storage(self) -> dict[str, Any]:
+        return {
+            "id": self.session_id,
+            "title": self.title,
+            "createdAt": self.created_at,
+            "updatedAt": self.updated_at,
+            "currentIndex": self.current_index,
+            "view": copy.deepcopy(self.view),
+            "pages": [p.to_storage() for p in self.pages],
+        }
+
+    def load_from_storage(self, data: dict[str, Any]) -> None:
+        self.active_stroke = None
+        self.active_erasing = False
+        self._ignored_stroke = False
+        self._erase_before_strokes = None
+        self._erase_mutated = False
+
+        self.session_id = str(data.get("id") or self.session_id)
+        self.title = str(data.get("title") or "Untitled Lecture")
+        self.created_at = int(data.get("createdAt") or time.time())
+        self.updated_at = int(data.get("updatedAt") or time.time())
+
+        view = default_view_settings()
+        saved_view = data.get("view") or {}
+        if isinstance(saved_view, dict):
+            for k in ("theme", "template", "rotation", "dualBoard", "eraserMode", "shapeAssist", "stageHoverDot"):
+                if k in saved_view:
+                    view[k] = saved_view[k]
+            if isinstance(saved_view.get("crop"), dict):
+                for side in ("top", "bottom", "left", "right"):
+                    view["crop"][side] = max(0.0, min(0.35, float(saved_view["crop"].get(side, 0.0))))
+        self.view = view
+
+        loaded_pages: list[Page] = []
+        max_pid = 0
+        max_sid = 0
+        for raw_p in data.get("pages") or []:
+            pid = int(raw_p.get("id") or (max_pid + 1))
+            max_pid = max(max_pid, pid)
+            strokes = list(raw_p.get("strokes") or [])
+            for s in strokes:
+                max_sid = max(max_sid, int(s.get("id", 0)))
+            loaded_pages.append(Page(page_id=pid, strokes=strokes, backdrop=raw_p.get("backdrop")))
+
+        if not loaded_pages:
+            loaded_pages = [Page(page_id=1)]
+            max_pid = 1
+
+        self.pages = loaded_pages
+        self._next_page_id = max_pid + 1
+        self._next_stroke_id = max_sid + 1
+        idx = int(data.get("currentIndex", 0))
+        self.current_index = max(0, min(len(self.pages) - 1, idx))
+        self.dirty = False
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "type": "snapshot",
+            "session": {
+                "id": self.session_id,
+                "title": self.title,
+                "createdAt": self.created_at,
+                "updatedAt": self.updated_at,
+            },
+            "device": dict(self.device),
+            "tool": {"tool": self.tool, "color": self.color, "width": self.width},
+            "view": copy.deepcopy(self.view),
+            "pageIndex": self.current_index,
+            "pageCount": len(self.pages),
+            "page": self.page.to_wire(),
+            "prevPage": self.prev_page.to_wire() if self.prev_page else None,
+            "pages": [p.to_wire() for p in self.pages],
+            "activeStroke": self.active_stroke,
+        }
+
+    def _page_event(self, slide_dir: int = 0) -> dict[str, Any]:
+        return {
+            "type": "page_state",
+            "pageIndex": self.current_index,
+            "pageCount": len(self.pages),
+            "page": self.page.to_wire(),
+            "prevPage": self.prev_page.to_wire() if self.prev_page else None,
+            "pages": [p.to_wire() for p in self.pages],
+            "slideDir": slide_dir,
+        }
+
+    def set_device_connected(
+        self, name: str, width: int, height: int, max_pressure: int, shadow: bool
+    ) -> dict[str, Any]:
+        self.device = {
+            "connected": True,
+            "name": name or "Kindle Scribe",
+            "width": max(1, width),
+            "height": max(1, height),
+            "maxPressure": max_pressure,
+            "shadow": shadow,
+            "events": 0,
+            "battery": self.device.get("battery"),
+            "charging": bool(self.device.get("charging", False)),
+            "rssi": self.device.get("rssi"),
+        }
+        return {"type": "device", "device": dict(self.device)}
+
+    def set_device_canvas(self, width: int, height: int) -> dict[str, Any]:
+        self.device["width"] = max(1, width)
+        self.device["height"] = max(1, height)
+        return {"type": "device", "device": dict(self.device)}
+
+    def set_device_status(
+        self, battery: int | None, rssi: int | None, charging: bool
+    ) -> dict[str, Any]:
+        self.device["battery"] = battery
+        self.device["rssi"] = rssi
+        self.device["charging"] = charging
+        return {"type": "device", "device": dict(self.device)}
+
+    def set_device_disconnected(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if self.active_stroke is not None:
+            out.extend(self._finish_stroke())
+        if self.active_erasing:
+            out.extend(self._finish_erase())
+        self._ignored_stroke = False
+        self.device["connected"] = False
+        out.append({"type": "hover_leave"})
+        out.append({"type": "device", "device": dict(self.device)})
+        return out
+
+    def set_tool(
+        self,
+        tool: str | None = None,
+        color: int | None = None,
+        width: float | None = None,
+    ) -> dict[str, Any]:
+        if tool in ("pen", "marker", "pencil", "highlighter", "eraser"):
+            self.tool = tool
+        if color is not None:
+            self.color = max(0, min(4, int(color)))
+        if width is not None:
+            self.width = max(0.8, min(24.0, float(width)))
+        return {
+            "type": "tool",
+            "tool": {"tool": self.tool, "color": self.color, "width": self.width},
+        }
+
+    def update_view(self, patch: dict[str, Any]) -> dict[str, Any]:
+        if patch.get("theme") in VALID_THEMES:
+            self.view["theme"] = patch["theme"]
+        if patch.get("template") in VALID_TEMPLATES:
+            self.view["template"] = patch["template"]
+        if "rotation" in patch:
+            self.view["rotation"] = int(patch["rotation"]) % 4
+        if "dualBoard" in patch:
+            self.view["dualBoard"] = bool(patch["dualBoard"])
+        if patch.get("eraserMode") in ("stroke", "precision"):
+            self.view["eraserMode"] = patch["eraserMode"]
+        if "shapeAssist" in patch:
+            self.view["shapeAssist"] = bool(patch["shapeAssist"])
+        if "stageHoverDot" in patch:
+            self.view["stageHoverDot"] = bool(patch["stageHoverDot"])
+        if isinstance(patch.get("crop"), dict):
+            for side in ("top", "bottom", "left", "right"):
+                if side in patch["crop"]:
+                    val = max(0.0, min(0.35, float(patch["crop"][side])))
+                    self.view["crop"][side] = round(val, 4)
+        self._touch()
+        return {"type": "view", "view": copy.deepcopy(self.view)}
+
+    def _finish_stroke(self) -> list[dict[str, Any]]:
+        s = self.active_stroke
+        self.active_stroke = None
+        if s is None or not s["points"]:
+            return []
+        self.page.strokes.append(s)
+        self.page.undo_stack.append({"op": "add", "stroke": s})
+        self.page.redo_stack.clear()
+        self._touch()
+        return [
+            {
+                "type": "stroke_end",
+                "id": s["id"],
+                "pageIndex": self.current_index,
+                "canUndo": True,
+                "canRedo": False,
+            }
+        ]
+
+    def _finish_erase(self) -> list[dict[str, Any]]:
+        self.active_erasing = False
+        before = self._erase_before_strokes
+        mutated = self._erase_mutated
+        self._erase_before_strokes = None
+        self._erase_mutated = False
+        if not mutated or before is None:
+            return []
+        self.page.undo_stack.append(
+            {
+                "op": "replace_page_strokes",
+                "before": before,
+                "after": list(self.page.strokes),
+            }
+        )
+        self.page.redo_stack.clear()
+        self._touch()
+        return [{"type": "history", "canUndo": True, "canRedo": False}]
+
+    def _erase_at(self, x: float, y: float) -> list[dict[str, Any]]:
+        mode = self.view.get("eraserMode", "stroke")
+        if mode == "precision":
+            new_strokes: list[dict[str, Any]] = []
+            changed = False
+            for s in self.page.strokes:
+                runs = _split_stroke_by_eraser(s, x, y, self.eraser_radius)
+                if runs is None:
+                    new_strokes.append(s)
+                else:
+                    changed = True
+                    for run in runs:
+                        sid = self._next_stroke_id
+                        self._next_stroke_id += 1
+                        new_strokes.append(
+                            {
+                                "id": sid,
+                                "tool": s["tool"],
+                                "color": s["color"],
+                                "width": s["width"],
+                                "points": run,
+                            }
+                        )
+            if not changed:
+                return []
+            self._erase_mutated = True
+            self.page.strokes = new_strokes
+            return [
+                {
+                    "type": "strokes_replaced",
+                    "pageIndex": self.current_index,
+                    "strokes": self.page.strokes,
+                }
+            ]
+
+        removed_ids: list[int] = []
+        kept: list[dict[str, Any]] = []
+        for s in self.page.strokes:
+            if _stroke_hit_test(s, x, y, self.eraser_radius):
+                removed_ids.append(s["id"])
+            else:
+                kept.append(s)
+        if not removed_ids:
+            return []
+        self._erase_mutated = True
+        self.page.strokes = kept
+        return [{"type": "erase_strokes", "ids": removed_ids, "pageIndex": self.current_index}]
+
+    def snap_stroke(self, stroke_id: int, new_points: list[list[float]]) -> list[dict[str, Any]]:
+        """Replace a recently completed stroke with snapped geometric shape points."""
+        if not new_points:
+            return []
+        clean_pts = [
+            [
+                round(max(0.0, min(1.0, float(p[0]))), 5),
+                round(max(0.0, min(1.0, float(p[1]))), 5),
+                round(max(0.05, min(1.0, float(p[2] if len(p) > 2 else 0.65))), 4),
+            ]
+            for p in new_points
+        ]
+        for idx, s in enumerate(self.page.strokes):
+            if s["id"] == stroke_id:
+                updated = dict(s)
+                updated["points"] = clean_pts
+                updated["snapped"] = True
+                self.page.strokes[idx] = updated
+                # Also update matching undo record if it's the latest op
+                if self.page.undo_stack and self.page.undo_stack[-1].get("op") == "add":
+                    if self.page.undo_stack[-1]["stroke"]["id"] == stroke_id:
+                        self.page.undo_stack[-1]["stroke"] = updated
+                self._touch()
+                return [
+                    {
+                        "type": "strokes_replaced",
+                        "pageIndex": self.current_index,
+                        "strokes": self.page.strokes,
+                    }
+                ]
+        return []
+
+    def handle_pen(
+        self,
+        msg_type: int,
+        x: float,
+        y: float,
+        pressure: float,
+        flags: int,
+        t_ms: int,
+        count_device_event: bool = True,
+    ) -> list[dict[str, Any]]:
+        if count_device_event:
+            self.device["events"] = int(self.device.get("events", 0)) + 1
+
+        x = round(max(0.0, min(1.0, x)), 5)
+        y = round(max(0.0, min(1.0, y)), 5)
+        pressure = round(max(0.0, min(1.0, pressure)), 4)
+        is_eraser = bool(flags & FLAG_ERASER) or (self.tool == "eraser")
+        is_button = bool(flags & FLAG_BUTTON)
+
+        if msg_type == MSG_PEN_NEAR:
+            if count_device_event and self._in_crop_margin(x, y) and not is_button:
+                return [{"type": "hover_leave"}]
+            return [
+                {
+                    "type": "hover",
+                    "x": x,
+                    "y": y,
+                    "eraser": is_eraser,
+                    "laser": is_button and not is_eraser,
+                    "t": t_ms,
+                }
+            ]
+
+        if msg_type == MSG_PEN_LEAVE:
+            self._ignored_stroke = False
+            out: list[dict[str, Any]] = []
+            if self.active_stroke is not None:
+                out.extend(self._finish_stroke())
+            if self.active_erasing:
+                out.extend(self._finish_erase())
+            out.append({"type": "hover_leave"})
+            return out
+
+        if msg_type == MSG_PEN_DOWN:
+            out = []
+            if self.active_stroke is not None:
+                out.extend(self._finish_stroke())
+            if self.active_erasing:
+                out.extend(self._finish_erase())
+
+            # Ignore Kindle Notebook system toolbar taps inside crop margin
+            if count_device_event and self._in_crop_margin(x, y):
+                self._ignored_stroke = True
+                return out
+            self._ignored_stroke = False
+
+            if is_eraser:
+                self.active_erasing = True
+                self._erase_before_strokes = list(self.page.strokes)
+                self._erase_mutated = False
+                out.append({"type": "hover", "x": x, "y": y, "eraser": True, "laser": False, "t": t_ms})
+                out.extend(self._erase_at(x, y))
+                return out
+
+            stroke_id = self._next_stroke_id
+            self._next_stroke_id += 1
+            if is_button:
+                # Holding stylus side button while touching glass -> instant Highlighter!
+                stroke_tool = "highlighter"
+                stroke_color = 2 if self.color == 0 else self.color
+            else:
+                stroke_tool = self.tool if self.tool in ("pen", "marker", "pencil", "highlighter") else "pen"
+                stroke_color = self.color
+            stroke = {
+                "id": stroke_id,
+                "tool": stroke_tool,
+                "color": stroke_color,
+                "width": self.width,
+                "points": [[x, y, pressure]],
+            }
+            self.active_stroke = stroke
+            out.append({"type": "stroke_start", "stroke": stroke, "pageIndex": self.current_index})
+            return out
+
+        if msg_type == MSG_PEN_MOVE:
+            if self._ignored_stroke:
+                return []
+            if self.active_erasing or (is_eraser and self.active_stroke is None):
+                if not self.active_erasing:
+                    self.active_erasing = True
+                    self._erase_before_strokes = list(self.page.strokes)
+                    self._erase_mutated = False
+                out = [{"type": "hover", "x": x, "y": y, "eraser": True, "laser": False, "t": t_ms}]
+                out.extend(self._erase_at(x, y))
+                return out
+            if self.active_stroke is None:
+                return self.handle_pen(
+                    MSG_PEN_DOWN, x, y, pressure, flags, t_ms, count_device_event=count_device_event
+                )
+            pts = self.active_stroke["points"]
+            if pts:
+                lx, ly, _ = pts[-1]
+                if (x - lx) ** 2 + (y - ly) ** 2 < 1e-8:
+                    return []
+            pts.append([x, y, pressure])
+            return [
+                {
+                    "type": "stroke_pt",
+                    "id": self.active_stroke["id"],
+                    "pt": [x, y, pressure],
+                    "pageIndex": self.current_index,
+                }
+            ]
+
+        if msg_type == MSG_PEN_UP:
+            if self._ignored_stroke:
+                self._ignored_stroke = False
+                return []
+            out = []
+            if self.active_stroke is not None:
+                out.extend(self._finish_stroke())
+            if self.active_erasing:
+                out.extend(self._finish_erase())
+            return out
+
+        return []
+
+    def undo(self) -> list[dict[str, Any]]:
+        if self.active_stroke is not None:
+            self._finish_stroke()
+        if self.active_erasing:
+            self._finish_erase()
+        if not self.page.undo_stack:
+            return []
+        action = self.page.undo_stack.pop()
+        op = action["op"]
+        if op == "add":
+            sid = action["stroke"]["id"]
+            self.page.strokes = [s for s in self.page.strokes if s["id"] != sid]
+        elif op == "replace_page_strokes":
+            self.page.strokes = list(action["before"])
+        elif op == "clear":
+            self.page.strokes = list(action["strokes"])
+        self.page.redo_stack.append(action)
+        self._touch()
+        return [self._page_event()]
+
+    def redo(self) -> list[dict[str, Any]]:
+        if not self.page.redo_stack:
+            return []
+        action = self.page.redo_stack.pop()
+        op = action["op"]
+        if op == "add":
+            self.page.strokes.append(action["stroke"])
+        elif op == "replace_page_strokes":
+            self.page.strokes = list(action["after"])
+        elif op == "clear":
+            self.page.strokes = []
+        self.page.undo_stack.append(action)
+        self._touch()
+        return [self._page_event()]
+
+    def clear_page(self) -> list[dict[str, Any]]:
+        if self.active_stroke is not None:
+            self._finish_stroke()
+        if self.active_erasing:
+            self._finish_erase()
+        if not self.page.strokes:
+            return []
+        self.page.undo_stack.append({"op": "clear", "strokes": list(self.page.strokes)})
+        self.page.redo_stack.clear()
+        self.page.strokes = []
+        self._touch()
+        return [self._page_event()]
+
+    def switch_page(self, target_index: int) -> list[dict[str, Any]]:
+        if self.active_stroke is not None:
+            self._finish_stroke()
+        if self.active_erasing:
+            self._finish_erase()
+        idx = max(0, min(len(self.pages) - 1, target_index))
+        if idx == self.current_index:
+            return []
+        slide_dir = 1 if idx > self.current_index else -1
+        self.current_index = idx
+        self._touch()
+        return [self._page_event(slide_dir=slide_dir)]
+
+    def page_next(self) -> list[dict[str, Any]]:
+        if self.current_index + 1 < len(self.pages):
+            return self.switch_page(self.current_index + 1)
+        return self.page_new()
+
+    def page_prev(self) -> list[dict[str, Any]]:
+        return self.switch_page(self.current_index - 1)
+
+    def page_new(self, backdrop: str | None = None) -> list[dict[str, Any]]:
+        if self.active_stroke is not None:
+            self._finish_stroke()
+        if self.active_erasing:
+            self._finish_erase()
+        self.pages.insert(self.current_index + 1, self._make_page(backdrop=backdrop))
+        self.current_index += 1
+        self._touch()
+        return [self._page_event(slide_dir=1)]
+
+    def duplicate_page(self, index: int | None = None) -> list[dict[str, Any]]:
+        idx = self.current_index if index is None else max(0, min(len(self.pages) - 1, index))
+        src = self.pages[idx]
+        cloned_strokes = []
+        for s in src.strokes:
+            ns = copy.deepcopy(s)
+            ns["id"] = self._next_stroke_id
+            self._next_stroke_id += 1
+            cloned_strokes.append(ns)
+        p = Page(page_id=self._next_page_id, strokes=cloned_strokes, backdrop=src.backdrop)
+        self._next_page_id += 1
+        self.pages.insert(idx + 1, p)
+        self.current_index = idx + 1
+        self._touch()
+        return [self._page_event(slide_dir=1)]
+
+    def delete_page(self, index: int | None = None) -> list[dict[str, Any]]:
+        if len(self.pages) <= 1:
+            return self.clear_page()
+        idx = self.current_index if index is None else max(0, min(len(self.pages) - 1, index))
+        self.pages.pop(idx)
+        self.current_index = min(self.current_index, len(self.pages) - 1)
+        self._touch()
+        return [self._page_event()]
+
+    def set_page_backdrop(self, asset_url: str | None) -> list[dict[str, Any]]:
+        self.page.backdrop = asset_url
+        self._touch()
+        return [self._page_event()]
+
+    def import_slide_pages(self, asset_urls: list[str]) -> list[dict[str, Any]]:
+        """Attach imported PDF slide pages into the deck starting at current page."""
+        if not asset_urls:
+            return []
+        if self.active_stroke is not None:
+            self._finish_stroke()
+        # If current page is completely blank, reuse it for slide 1
+        start_idx = self.current_index
+        if not self.page.strokes and self.page.backdrop is None:
+            self.page.backdrop = asset_urls[0]
+            insert_pos = start_idx + 1
+            rest = asset_urls[1:]
+        else:
+            insert_pos = start_idx + 1
+            rest = asset_urls
+            self.current_index = insert_pos
+        for url in rest:
+            self.pages.insert(insert_pos, self._make_page(backdrop=url))
+            insert_pos += 1
+        self._touch()
+        return [self._page_event(slide_dir=1)]

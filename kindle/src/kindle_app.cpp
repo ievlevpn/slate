@@ -1,0 +1,1043 @@
+#include "kindle_app.h"
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <linux/input.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+#include "canvas_gfx.h"
+#include "kindle_display.h"
+#include "pen_decoder.h"
+#include "protocol.h"
+#include "telemetry.h"
+#include "wet_ink.h"
+
+namespace slate {
+
+namespace {
+
+std::atomic<bool> gAppStop{false};
+
+void onAppSignal(int) {
+    gAppStop.store(true);
+}
+
+int64_t steadyMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+bool hasBit(const unsigned long* bits, int bit) {
+    constexpr int kBits = static_cast<int>(sizeof(unsigned long) * 8);
+    return ((bits[bit / kBits] >> (bit % kBits)) & 1UL) != 0;
+}
+
+int scoreStylusDev(int fd, std::string& name, bool raw) {
+    unsigned long keys[KEY_MAX / (sizeof(unsigned long) * 8) + 1] = {};
+    unsigned long abs[ABS_MAX / (sizeof(unsigned long) * 8) + 1] = {};
+    if (::ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys) < 0 ||
+        ::ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs), abs) < 0) {
+        return 0;
+    }
+    if (!hasBit(keys, BTN_TOOL_PEN) || !hasBit(abs, ABS_X) || !hasBit(abs, ABS_Y)) return 0;
+    if (hasBit(abs, ABS_MT_SLOT)) return 0;
+    char buf[128] = "";
+    ::ioctl(fd, EVIOCGNAME(sizeof buf - 1), buf);
+    name = buf;
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const bool isCustom = lower.find("custom") != std::string::npos;
+    if (raw) return isCustom ? 1 : 2;
+    return lower.find("stylus") != std::string::npos ? 2 : 1;
+}
+
+int openPowerKey() {
+    DIR* d = ::opendir("/dev/input");
+    if (!d) return -1;
+    int pwrFd = -1;
+    while (dirent* e = ::readdir(d)) {
+        if (std::strncmp(e->d_name, "event", 5) != 0) continue;
+        std::string p = std::string("/dev/input/") + e->d_name;
+        int cand = ::open(p.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (cand < 0) continue;
+        unsigned long keys[KEY_MAX / (sizeof(unsigned long) * 8) + 1] = {};
+        if (::ioctl(cand, EVIOCGBIT(EV_KEY, sizeof keys), keys) >= 0 && hasBit(keys, KEY_POWER)) {
+            char name[128] = "";
+            ::ioctl(cand, EVIOCGNAME(sizeof name - 1), name);
+            if (!hasBit(keys, BTN_TOOL_PEN) && std::strstr(name, "kindle-input-pt") == nullptr) {
+                pwrFd = cand;
+                break;
+            }
+        }
+        ::close(cand);
+    }
+    ::closedir(d);
+    return pwrFd;
+}
+
+void touchKeepAwake() {
+    int rc = std::system("lipc-set-prop com.lab126.powerd touchScreenSaverTimeout 1 >/dev/null 2>&1");
+    (void)rc;
+}
+
+struct LocalPoint {
+    float nx = 0.0f;
+    float ny = 0.0f;
+    float p = 0.65f;
+};
+
+struct LocalStroke {
+    uint8_t tool = 0;   // 0=pen, 1=highlighter, 3=marker, 4=pencil
+    uint8_t color = 0;  // 0..4
+    float width = 2.8f;
+    std::vector<LocalPoint> pts;
+};
+
+struct LocalPage {
+    std::vector<LocalStroke> strokes;
+    std::vector<std::vector<LocalStroke>> undoSnapshots;
+    std::vector<std::vector<LocalStroke>> redoSnapshots;
+};
+
+float distPtSegSq(float px, float py, float ax, float ay, float bx, float by) {
+    float dx = bx - ax, dy = by - ay;
+    float l2 = dx * dx + dy * dy;
+    if (l2 <= 1e-10f) return (px - ax) * (px - ax) + (py - ay) * (py - ay);
+    float t = std::clamp(((px - ax) * dx + (py - ay) * dy) / l2, 0.0f, 1.0f);
+    float cx = ax + t * dx, cy = ay + t * dy;
+    return (px - cx) * (px - cx) + (py - cy) * (py - cy);
+}
+
+bool strokeHitTest(const LocalStroke& s, float nx, float ny, float rad) {
+    if (s.pts.empty()) return false;
+    const float r2 = rad * rad;
+    if (s.pts.size() == 1) {
+        float dx = s.pts[0].nx - nx, dy = s.pts[0].ny - ny;
+        return dx * dx + dy * dy <= r2;
+    }
+    for (size_t i = 0; i + 1 < s.pts.size(); ++i) {
+        if (distPtSegSq(nx, ny, s.pts[i].nx, s.pts[i].ny, s.pts[i + 1].nx, s.pts[i + 1].ny) <= r2) {
+            return true;
+        }
+    }
+    return false;
+}
+
+enum class BtnAction {
+    ToolPen,
+    ToolMarker,
+    ToolPencil,
+    ToolHighlighter,
+    ToolEraser,
+    Color0,
+    Color1,
+    Color2,
+    Color3,
+    Color4,
+    CycleWidth,
+    CycleTemplate,
+    Undo,
+    Redo,
+    Clear,
+    PagePrev,
+    PageNext,
+    PageNew,
+    FullRefresh,
+    CloseApp,
+};
+
+struct ToolbarBtn {
+    Rect rect;
+    BtnAction action;
+};
+
+constexpr float kWidthPresets[3] = {1.9f, 2.8f, 4.4f};
+constexpr const char* kBwSwatchLabels[5] = {"K", "B", "Y", "R", "G"};
+constexpr int kToolbarH = 104;
+
+class NativeSlateApp {
+public:
+    NativeSlateApp(const AppOptions& opts, KindleDisplay& disp)
+        : opts_(opts), disp_(disp), gfx_(disp.width(), disp.height()) {
+        pages_.emplace_back();
+    }
+
+    int run() {
+        int penFd = -1;
+        std::string devPath, devName;
+        if (!opts_.forcedPenDevice.empty()) {
+            penFd = ::open(opts_.forcedPenDevice.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (penFd >= 0) {
+                devPath = opts_.forcedPenDevice;
+                scoreStylusDev(penFd, devName, opts_.rawPen);
+            }
+        } else if (DIR* d = ::opendir("/dev/input")) {
+            int best = 0;
+            while (dirent* e = ::readdir(d)) {
+                if (std::strncmp(e->d_name, "event", 5) != 0) continue;
+                std::string p = std::string("/dev/input/") + e->d_name;
+                int cand = ::open(p.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                if (cand < 0) continue;
+                std::string n;
+                int s = scoreStylusDev(cand, n, opts_.rawPen);
+                if (s > best) {
+                    if (penFd >= 0) ::close(penFd);
+                    penFd = cand;
+                    best = s;
+                    devPath = p;
+                    devName = n;
+                } else {
+                    ::close(cand);
+                }
+            }
+            ::closedir(d);
+        }
+
+        if (penFd < 0) {
+            std::fprintf(stderr, "[slate] error: no stylus digitizer found\n");
+            return 2;
+        }
+
+        input_absinfo ax{}, ay{}, ap{};
+        ::ioctl(penFd, EVIOCGABS(ABS_X), &ax);
+        ::ioctl(penFd, EVIOCGABS(ABS_Y), &ay);
+        if (::ioctl(penFd, EVIOCGABS(ABS_PRESSURE), &ap) == 0) map_.maxPressure = ap.maximum;
+        map_.minX = ax.minimum;
+        map_.maxX = ax.maximum;
+        map_.minY = ay.minimum;
+        map_.maxY = ay.maximum;
+        map_.panelW = std::min(disp_.width(), disp_.height());
+        map_.panelH = std::max(disp_.width(), disp_.height());
+        map_.guessSwap();
+        map_.quarterTurns = opts_.rawPen ? readFbQuarterTurns() : (disp_.width() > disp_.height() ? 1 : 0);
+        decoder_.setMapping(map_);
+
+        std::fprintf(stderr, "[slate] native app: pen=%s (%s) win=%dx%d turns=%d color=%d\n",
+                     devPath.c_str(), devName.c_str(), disp_.width(), disp_.height(),
+                     map_.quarterTurns, disp_.hasColorPanel() ? 1 : 0);
+
+        // Try hardware WetInk (1st-gen B&W Scribe uses 0x537a70/0x537a6f; Colorsoft falls back to MIT-SHM A2)
+        WetInk::forceOff();
+        if (opts_.allowWetInk) {
+            wet_ = WetInk::open();
+            if (wet_ && !wet_->connect(disp_.window(), 0, kToolbarH, disp_.width(), disp_.height() - kToolbarH)) {
+                wet_.reset();
+            }
+        }
+        syncWetInkTool();
+
+        client_ = std::make_unique<NetClient>(opts_.net, makeHello());
+        client_->start();
+        client_->enqueue(wire::encodeSetTool(tool_, color_, width_));
+
+        if (opts_.keepAwake) touchKeepAwake();
+        int pwrFd = openPowerKey();
+
+        layoutToolbar();
+        redrawAll(RefreshMode::Full);
+
+        ::signal(SIGINT, onAppSignal);
+        ::signal(SIGTERM, onAppSignal);
+        ::signal(SIGHUP, onAppSignal);
+        ::signal(SIGPIPE, SIG_IGN);
+
+        int64_t lastActivityMs = steadyMs();
+        int64_t lastRotMs = lastActivityMs;
+        int64_t lastWakeMs = lastActivityMs;
+        int64_t lastTelMs = 0;
+        int64_t lastInkFlushMs = lastActivityMs;
+        bool lastConnected = false;
+
+        pollfd pfds[3] = {};
+        pfds[0].fd = penFd;
+        pfds[0].events = POLLIN;
+        pfds[1].fd = disp_.x11Fd();
+        pfds[1].events = POLLIN;
+        pfds[2].fd = pwrFd;
+        pfds[2].events = POLLIN;
+        const nfds_t nfds = (pwrFd >= 0) ? 3 : 2;
+        input_event buf[64];
+
+        while (!gAppStop.load() && !quitRequested_) {
+            const int64_t preNow = steadyMs();
+            int pollMs = 25;
+            if (!pendingInkDirty_.empty() || !pendingHiDirty_.empty()) {
+                const int64_t rem = 18 - (preNow - lastInkFlushMs);
+                pollMs = rem > 1 ? static_cast<int>(rem) : 1;
+            }
+            ::poll(pfds, nfds, pollMs);
+            const int64_t now = steadyMs();
+
+            const bool isConn = client_->connected();
+            if (isConn != lastConnected) {
+                lastConnected = isConn;
+                redrawToolbar(RefreshMode::FastUi);
+                if (isConn) {
+                    client_->enqueue(wire::encodeSetTool(tool_, color_, width_));
+                    client_->enqueue(wire::encodeSetTemplate(templateId_));
+                    lastTelMs = 0;
+                }
+            }
+
+            if (opts_.disconnectTimeoutSec > 0 && !isConn &&
+                client_->disconnectedMs() >= static_cast<int64_t>(opts_.disconnectTimeoutSec) * 1000) {
+                std::fprintf(stderr, "[slate] server unreachable for %ds; exiting cleanly\n",
+                             opts_.disconnectTimeoutSec);
+                break;
+            }
+            if (opts_.idleTimeoutSec > 0 && (now - lastActivityMs) >= static_cast<int64_t>(opts_.idleTimeoutSec) * 1000) {
+                std::fprintf(stderr, "[slate] idle for %ds; exiting cleanly\n", opts_.idleTimeoutSec);
+                break;
+            }
+            if (opts_.keepAwake && isConn && (now - lastWakeMs >= 60000)) {
+                lastWakeMs = now;
+                touchKeepAwake();
+            }
+            if (isConn && (lastTelMs == 0 || now - lastTelMs >= 30000)) {
+                lastTelMs = now;
+                const auto tel = readDeviceTelemetry();
+                client_->enqueue(wire::encodeDeviceStatus(tel.batteryPct, tel.rssiDbm, tel.charging));
+            }
+
+            for (const auto& cmd : client_->drainInbound()) {
+                handleServerCmd(cmd);
+            }
+
+            if (opts_.rawPen && now - lastRotMs >= 500) {
+                lastRotMs = now;
+                int newTurns = readFbQuarterTurns();
+                if (newTurns != map_.quarterTurns) {
+                    map_.quarterTurns = newTurns;
+                    decoder_.setMapping(map_);
+                }
+            }
+
+            if (pwrFd >= 0 && (pfds[2].revents & POLLIN)) {
+                bool pressed = false;
+                for (;;) {
+                    ssize_t n = ::read(pwrFd, buf, sizeof buf);
+                    if (n <= 0) break;
+                    for (size_t i = 0; i < static_cast<size_t>(n) / sizeof(input_event); ++i) {
+                        if (buf[i].type == EV_KEY && buf[i].code == KEY_POWER && buf[i].value == 1) pressed = true;
+                    }
+                }
+                if (pressed) {
+                    std::fprintf(stderr, "[slate] power button pressed; exiting cleanly\n");
+                    break;
+                }
+            }
+
+            bool exposed = false, resized = false, closed = false;
+            auto touches = disp_.pollX11(exposed, resized, closed);
+            if (closed) break;
+            if (resized) {
+                gfx_.resize(disp_.width(), disp_.height());
+                layoutToolbar();
+                if (wet_) wet_->setCanvas(0, kToolbarH, disp_.width(), disp_.height() - kToolbarH);
+                client_->updateHello(makeHello());
+                client_->enqueue(wire::encodeSetCanvas(
+                    static_cast<uint16_t>(disp_.width()),
+                    static_cast<uint16_t>(std::max(1, disp_.height() - kToolbarH))));
+                redrawAll(RefreshMode::Quality);
+            } else if (exposed) {
+                redrawAll(RefreshMode::Quality);
+            }
+            for (const auto& t : touches) {
+                if (t.type == TouchEvent::Type::Down) {
+                    if (t.y < kToolbarH && !penTouching_) {
+                        lastActivityMs = now;
+                        handleToolbarTap(t.x, t.y);
+                    }
+                }
+            }
+
+            if (pfds[0].revents & POLLIN) {
+                for (;;) {
+                    ssize_t n = ::read(penFd, buf, sizeof buf);
+                    if (n <= 0) break;
+                    for (size_t i = 0; i < static_cast<size_t>(n) / sizeof(input_event); ++i) {
+                        auto evs = decoder_.feed(buf[i].type, buf[i].code, buf[i].value, now);
+                        if (!evs.empty()) lastActivityMs = now;
+                        for (const auto& pe : evs) handlePenEvent(pe);
+                        if (decoder_.needsResync()) {
+                            unsigned long keys[KEY_MAX / (sizeof(unsigned long) * 8) + 1] = {};
+                            input_absinfo rx{}, ry{}, rp{};
+                            ::ioctl(penFd, EVIOCGKEY(sizeof keys), keys);
+                            ::ioctl(penFd, EVIOCGABS(ABS_X), &rx);
+                            ::ioctl(penFd, EVIOCGABS(ABS_Y), &ry);
+                            ::ioctl(penFd, EVIOCGABS(ABS_PRESSURE), &rp);
+                            for (const auto& pe : decoder_.resync(
+                                     hasBit(keys, BTN_TOOL_PEN), hasBit(keys, BTN_TOOL_RUBBER),
+                                     hasBit(keys, BTN_TOUCH), hasBit(keys, BTN_STYLUS),
+                                     rx.value, ry.value, rp.value, now)) {
+                                handlePenEvent(pe);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Flush live ink (WFM_A2) or live highlighter (WFM_GL16 - zero 1-bit box trails!)
+            if (now - lastInkFlushMs >= 18) {
+                if (!pendingInkDirty_.empty()) {
+                    disp_.present(gfx_, pendingInkDirty_, RefreshMode::Ink);
+                    pendingInkDirty_ = {};
+                    lastInkFlushMs = now;
+                } else if (!pendingHiDirty_.empty()) {
+                    disp_.present(gfx_, pendingHiDirty_, RefreshMode::Highlight);
+                    pendingHiDirty_ = {};
+                    lastInkFlushMs = now;
+                }
+            }
+
+            // Deferred color settle: 600 ms after lifting the pen on a colored or highlighter stroke
+            if (!pendingColorSettle_.empty() && !penTouching_ && (now - lastPenUpMs_ >= 600)) {
+                disp_.present(gfx_, pendingColorSettle_, RefreshMode::Quality);
+                pendingColorSettle_ = {};
+            }
+        }
+
+        if (wet_) wet_->disconnect();
+        client_->stop();
+        if (pwrFd >= 0) ::close(pwrFd);
+        ::close(penFd);
+        std::fprintf(stderr, "[slate] native app exited cleanly\n");
+        return 0;
+    }
+
+private:
+    LocalPage& page() { return pages_[pageIndex_]; }
+
+    std::vector<uint8_t> makeHello() const {
+        const uint16_t cw = static_cast<uint16_t>(std::max(1, disp_.width()));
+        const uint16_t ch = static_cast<uint16_t>(std::max(1, disp_.height() - kToolbarH));
+        return wire::encodeHello(cw, ch, static_cast<uint16_t>(std::max(0, map_.maxPressure)),
+                                 false, opts_.deviceLabel);
+    }
+
+    RGB highlighterTint(uint8_t colorIdx) const {
+        return disp_.hasColorPanel() ? kEinkHiTints[colorIdx % 5] : kBwHiTint;
+    }
+
+    void syncWetInkTool() {
+        if (!wet_) return;
+        // Pause hardware black wet-ink whenever using Highlighter, Eraser, rubber end, or side button
+        const bool wantPen = (tool_ != 1 && tool_ != 2) && !penEraserNear_ && !penButtonNear_;
+        wet_->setMode(wantPen ? WetInk::Mode::Pen : WetInk::Mode::Paused);
+        float t = width_ * 1.25f;
+        if (tool_ == 3) t *= 1.55f;
+        else if (tool_ == 4) t *= 0.72f;
+        wet_->setThickness(std::clamp(t, 1.5f, 12.0f));
+    }
+
+    float strokeRadiusPx(uint8_t tool, float width, float pressure) const {
+        const float minDim = static_cast<float>(std::min(disp_.width(), disp_.height() - kToolbarH));
+        const float scale = minDim / 900.0f;
+        const float base = width * scale;
+        const float p = std::clamp(pressure, 0.1f, 1.0f);
+        if (tool == 1) return std::max(10.0f * scale, base * 2.6f);
+        if (tool == 3) return std::max(2.0f * scale, base * 1.55f * (0.78f + 0.35f * p)) * 0.5f;
+        if (tool == 4) return std::max(1.0f, base * 0.68f * (0.45f + 0.9f * p)) * 0.5f;
+        return std::max(1.2f, base * (0.42f + 1.05f * std::pow(p, 0.82f))) * 0.5f;
+    }
+
+    int canvasX(float nx) const {
+        return static_cast<int>(std::clamp(nx, 0.0f, 1.0f) * (disp_.width() - 1) + 0.5f);
+    }
+    int canvasY(float ny) const {
+        const int ch = std::max(1, disp_.height() - kToolbarH);
+        return kToolbarH + static_cast<int>(std::clamp(ny, 0.0f, 1.0f) * (ch - 1) + 0.5f);
+    }
+
+    Rect drawLocalSegment(uint8_t tool, uint8_t color, float width,
+                          int x0, int y0, int x1, int y1, float pressure) {
+        const float r = strokeRadiusPx(tool, width, pressure);
+        if (tool == 1) {
+            // Darken/min-channel blend: highlighter flows cleanly BEHIND black ink with zero overlap dark spots!
+            return gfx_.drawSegmentDarken(x0, y0, x1, y1, r, highlighterTint(color));
+        }
+        const RGB col = disp_.hasColorPanel() ? kEinkColors[color % 5] : RGB{0, 0, 0};
+        const uint8_t alpha = (tool == 4) ? 210 : 255;
+        return gfx_.drawSegment(x0, y0, x1, y1, r, col, alpha);
+    }
+
+    Rect drawLocalStroke(const LocalStroke& s) {
+        Rect dirty{};
+        if (s.pts.empty()) return dirty;
+        if (s.pts.size() == 1) {
+            const int x = canvasX(s.pts[0].nx);
+            const int y = canvasY(s.pts[0].ny);
+            return drawLocalSegment(s.tool, s.color, s.width, x, y, x, y, s.pts[0].p);
+        }
+        for (size_t i = 1; i < s.pts.size(); ++i) {
+            const int x0 = canvasX(s.pts[i - 1].nx);
+            const int y0 = canvasY(s.pts[i - 1].ny);
+            const int x1 = canvasX(s.pts[i].nx);
+            const int y1 = canvasY(s.pts[i].ny);
+            dirty.unite(drawLocalSegment(s.tool, s.color, s.width, x0, y0, x1, y1,
+                                         0.5f * (s.pts[i - 1].p + s.pts[i].p)));
+        }
+        return dirty;
+    }
+
+    void drawAllStrokesLayered() {
+        // Pass 1: Highlighters ALWAYS underneath ink
+        for (const auto& s : page().strokes) {
+            if (s.tool == 1) drawLocalStroke(s);
+        }
+        // Pass 2: Pen, Marker, Pencil crisply on top
+        for (const auto& s : page().strokes) {
+            if (s.tool != 1) drawLocalStroke(s);
+        }
+    }
+
+    void drawTemplateOnCanvas() {
+        const int W = disp_.width();
+        const int H = disp_.height();
+        // Pure white (255,255,255) prevents WFM_A2 ink boxes!
+        gfx_.fillRect({0, kToolbarH, W, H - kToolbarH}, {255, 255, 255});
+        if (templateId_ == 0) return;
+
+        const RGB gridCol{205, 206, 210};
+        const int step = std::max(48, std::min(W, H - kToolbarH) / 22);
+        if (templateId_ == 1) {
+            for (int y = kToolbarH + step; y < H; y += step) gfx_.fillRect({0, y, W, 1}, gridCol);
+        } else if (templateId_ == 2) {
+            for (int y = kToolbarH + step; y < H; y += step) {
+                for (int x = step; x < W; x += step) gfx_.fillCircle(x, y, 2, {180, 182, 188});
+            }
+        } else if (templateId_ == 3) {
+            for (int x = step; x < W; x += step) gfx_.fillRect({x, kToolbarH, 1, H - kToolbarH}, gridCol);
+            for (int y = kToolbarH + step; y < H; y += step) gfx_.fillRect({0, y, W, 1}, gridCol);
+        }
+    }
+
+    void layoutToolbar() {
+        buttons_.clear();
+        const int W = disp_.width();
+        const int bh = 74;
+        const int by = (kToolbarH - bh) / 2;
+        const int gap = 8;
+
+        // Clean icon-only buttons fit comfortably on both 1860px (B&W Scribe) and 1986px+ (Colorsoft)
+        const int iconW = (W >= 2200) ? 80 : 68;
+        const int swW = (W >= 2200) ? 62 : 52;
+
+        int x = 48;
+        auto add = [&](int w, BtnAction act) {
+            buttons_.push_back({{x, by, w, bh}, act});
+            x += w + gap;
+        };
+
+        // 5-tool full Kindle toolbox
+        add(iconW, BtnAction::ToolPen);
+        add(iconW, BtnAction::ToolMarker);
+        add(iconW, BtnAction::ToolPencil);
+        add(iconW, BtnAction::ToolHighlighter);
+        add(iconW, BtnAction::ToolEraser);
+        x += 12;
+
+        // 5 color swatches
+        add(swW, BtnAction::Color0);
+        add(swW, BtnAction::Color1);
+        add(swW, BtnAction::Color2);
+        add(swW, BtnAction::Color3);
+        add(swW, BtnAction::Color4);
+        x += 12;
+
+        // Width & Template icons
+        add(iconW, BtnAction::CycleWidth);
+        add(iconW, BtnAction::CycleTemplate);
+
+        // Right group: Undo, Redo, Clear, Pages (< 1/N > +), Refresh, Close
+        int rx = W - 16;
+        auto addRight = [&](int w, BtnAction act) {
+            rx -= w;
+            buttons_.push_back({{rx, by, w, bh}, act});
+            rx -= gap;
+        };
+
+        addRight(iconW, BtnAction::CloseApp);
+        addRight(iconW, BtnAction::FullRefresh);
+        rx -= 10;
+        addRight(iconW, BtnAction::PageNew);
+        addRight(iconW, BtnAction::PageNext);
+        pageCounterRect_ = {rx - 90, by, 90, bh};
+        rx -= (90 + gap);
+        addRight(iconW, BtnAction::PagePrev);
+        rx -= 10;
+        addRight(iconW, BtnAction::Clear);
+        addRight(iconW, BtnAction::Redo);
+        addRight(iconW, BtnAction::Undo);
+    }
+
+    void drawToolbar() {
+        const int W = disp_.width();
+        gfx_.fillRect({0, 0, W, kToolbarH}, {244, 244, 244});
+        gfx_.fillRect({0, kToolbarH - 2, W, 2}, {182, 182, 186});
+
+        // Live connection status dot
+        if (client_ && client_->connected()) {
+            const RGB dotCol = disp_.hasColorPanel() ? RGB{24, 150, 72} : RGB{20, 20, 20};
+            gfx_.fillCircle(24, kToolbarH / 2, 10, dotCol);
+        } else {
+            gfx_.strokeCircle(24, kToolbarH / 2, 10, {130, 130, 134}, 3);
+        }
+
+        for (const auto& b : buttons_) {
+            bool active = false;
+            int swatchIdx = -1;
+            if (b.action == BtnAction::ToolPen) active = (tool_ == 0);
+            else if (b.action == BtnAction::ToolHighlighter) active = (tool_ == 1);
+            else if (b.action == BtnAction::ToolEraser) active = (tool_ == 2);
+            else if (b.action == BtnAction::ToolMarker) active = (tool_ == 3);
+            else if (b.action == BtnAction::ToolPencil) active = (tool_ == 4);
+            else if (b.action >= BtnAction::Color0 && b.action <= BtnAction::Color4) {
+                swatchIdx = static_cast<int>(b.action) - static_cast<int>(BtnAction::Color0);
+                active = (color_ == swatchIdx);
+            }
+
+            if (swatchIdx >= 0) {
+                const int cx = b.rect.x + b.rect.w / 2;
+                const int cy = b.rect.y + b.rect.h / 2;
+                if (disp_.hasColorPanel()) {
+                    gfx_.fillCircle(cx, cy, 18, kEinkColors[swatchIdx]);
+                } else {
+                    // On B&W Scribe, draw distinct gray-level rings + crisp letter (K/B/Y/R/G) for Zoom colors!
+                    const RGB bwFill = (swatchIdx == 0) ? RGB{20, 20, 20} : RGB{232, 232, 232};
+                    const RGB bwTxt = (swatchIdx == 0) ? RGB{255, 255, 255} : RGB{20, 20, 20};
+                    gfx_.fillCircle(cx, cy, 18, bwFill);
+                    gfx_.strokeCircle(cx, cy, 18, {70, 70, 70}, 2);
+                    const int tw = gfx_.measureText(kBwSwatchLabels[swatchIdx], 2);
+                    gfx_.drawText(cx - tw / 2, cy - 7, kBwSwatchLabels[swatchIdx], 2, bwTxt);
+                }
+                if (active) {
+                    gfx_.strokeCircle(cx, cy, 24, {16, 16, 16}, 4);
+                } else if (disp_.hasColorPanel()) {
+                    gfx_.strokeCircle(cx, cy, 20, {180, 180, 184}, 2);
+                }
+                continue;
+            }
+
+            const RGB bg = active ? RGB{22, 22, 24} : RGB{255, 255, 255};
+            const RGB fg = active ? RGB{255, 255, 255} : RGB{22, 22, 24};
+            gfx_.fillRoundRect(b.rect, 12, bg);
+            gfx_.strokeRoundRect(b.rect, 12, active ? RGB{22, 22, 24} : RGB{188, 188, 192}, 2);
+
+            if (b.action == BtnAction::CycleWidth) {
+                const int cx = b.rect.x + b.rect.w / 2;
+                const int cy = b.rect.y + b.rect.h / 2;
+                const int r = (widthIdx_ == 0) ? 5 : (widthIdx_ == 1 ? 10 : 15);
+                gfx_.fillCircle(cx, cy, r, fg);
+                continue;
+            }
+
+            IconKind icon = IconKind::Pen;
+            switch (b.action) {
+                case BtnAction::ToolPen: icon = IconKind::Pen; break;
+                case BtnAction::ToolMarker: icon = IconKind::Marker; break;
+                case BtnAction::ToolPencil: icon = IconKind::Pencil; break;
+                case BtnAction::ToolHighlighter: icon = IconKind::Highlighter; break;
+                case BtnAction::ToolEraser: icon = IconKind::Eraser; break;
+                case BtnAction::CycleTemplate:
+                    icon = (templateId_ == 0) ? IconKind::TemplateBlank
+                         : (templateId_ == 1) ? IconKind::TemplateRuled
+                         : (templateId_ == 2) ? IconKind::TemplateDots
+                                              : IconKind::TemplateGraph;
+                    break;
+                case BtnAction::Undo: icon = IconKind::Undo; break;
+                case BtnAction::Redo: icon = IconKind::Redo; break;
+                case BtnAction::Clear: icon = IconKind::Clear; break;
+                case BtnAction::PagePrev: icon = IconKind::PagePrev; break;
+                case BtnAction::PageNext: icon = IconKind::PageNext; break;
+                case BtnAction::PageNew: icon = IconKind::PageNew; break;
+                case BtnAction::FullRefresh: icon = IconKind::Refresh; break;
+                case BtnAction::CloseApp: icon = IconKind::Close; break;
+                default: break;
+            }
+            gfx_.drawIcon(b.rect, icon, fg, bg);
+        }
+
+        // Page counter ("1/2")
+        char pbuf[24];
+        std::snprintf(pbuf, sizeof(pbuf), "%zu/%zu", pageIndex_ + 1, pages_.size());
+        const std::string ptxt = pbuf;
+        const int scale = 3;
+        const int tw = gfx_.measureText(ptxt, scale);
+        const int tx = pageCounterRect_.x + (pageCounterRect_.w - tw) / 2;
+        const int ty = pageCounterRect_.y + (pageCounterRect_.h - 7 * scale) / 2;
+        gfx_.drawText(tx, ty, ptxt, scale, {22, 22, 24});
+    }
+
+    void redrawToolbar(RefreshMode mode) {
+        drawToolbar();
+        disp_.present(gfx_, {0, 0, disp_.width(), kToolbarH}, mode);
+    }
+
+    void redrawCanvas(RefreshMode mode) {
+        pendingInkDirty_ = {};
+        pendingHiDirty_ = {};
+        pendingColorSettle_ = {};
+        drawTemplateOnCanvas();
+        drawAllStrokesLayered();
+        disp_.present(gfx_, {0, kToolbarH, disp_.width(), disp_.height() - kToolbarH}, mode);
+    }
+
+    void redrawAll(RefreshMode mode) {
+        pendingInkDirty_ = {};
+        pendingHiDirty_ = {};
+        pendingColorSettle_ = {};
+        drawToolbar();
+        drawTemplateOnCanvas();
+        drawAllStrokesLayered();
+        disp_.present(gfx_, {0, 0, disp_.width(), disp_.height()}, mode);
+    }
+
+    void pushUndoSnapshot() {
+        page().undoSnapshots.push_back(page().strokes);
+        if (page().undoSnapshots.size() > 60) page().undoSnapshots.erase(page().undoSnapshots.begin());
+        page().redoSnapshots.clear();
+    }
+
+    void doUndo(bool notifyServer) {
+        if (page().undoSnapshots.empty()) return;
+        page().redoSnapshots.push_back(page().strokes);
+        page().strokes = std::move(page().undoSnapshots.back());
+        page().undoSnapshots.pop_back();
+        if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlUndo));
+        redrawCanvas(RefreshMode::Quality);
+    }
+
+    void doRedo(bool notifyServer) {
+        if (page().redoSnapshots.empty()) return;
+        page().undoSnapshots.push_back(page().strokes);
+        page().strokes = std::move(page().redoSnapshots.back());
+        page().redoSnapshots.pop_back();
+        if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlRedo));
+        redrawCanvas(RefreshMode::Quality);
+    }
+
+    void doClear(bool notifyServer) {
+        if (!page().strokes.empty()) {
+            pushUndoSnapshot();
+            page().strokes.clear();
+        }
+        if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlClear));
+        redrawCanvas(RefreshMode::Quality);
+    }
+
+    void doPagePrev(bool notifyServer) {
+        if (pageIndex_ > 0) {
+            --pageIndex_;
+            if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlPagePrev));
+            redrawAll(RefreshMode::Quality);
+        }
+    }
+
+    void doPageNext(bool notifyServer) {
+        if (pageIndex_ + 1 < pages_.size()) {
+            ++pageIndex_;
+        } else {
+            pages_.emplace_back();
+            pageIndex_ = pages_.size() - 1;
+        }
+        if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlPageNext));
+        redrawAll(RefreshMode::Quality);
+    }
+
+    void doPageNew(bool notifyServer) {
+        pages_.insert(pages_.begin() + static_cast<std::ptrdiff_t>(pageIndex_ + 1), LocalPage{});
+        ++pageIndex_;
+        if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlPageNew));
+        redrawAll(RefreshMode::Quality);
+    }
+
+    void handleToolbarTap(int x, int y) {
+        for (const auto& b : buttons_) {
+            if (!b.rect.contains(x, y)) continue;
+            switch (b.action) {
+                case BtnAction::ToolPen: tool_ = 0; break;
+                case BtnAction::ToolHighlighter: tool_ = 1; break;
+                case BtnAction::ToolEraser: tool_ = 2; break;
+                case BtnAction::ToolMarker: tool_ = 3; break;
+                case BtnAction::ToolPencil: tool_ = 4; break;
+                case BtnAction::Color0:
+                case BtnAction::Color1:
+                case BtnAction::Color2:
+                case BtnAction::Color3:
+                case BtnAction::Color4:
+                    color_ = static_cast<uint8_t>(static_cast<int>(b.action) - static_cast<int>(BtnAction::Color0));
+                    if (tool_ == 2) tool_ = 0;
+                    break;
+                case BtnAction::CycleWidth:
+                    widthIdx_ = (widthIdx_ + 1) % 3;
+                    width_ = kWidthPresets[widthIdx_];
+                    break;
+                case BtnAction::CycleTemplate:
+                    templateId_ = (templateId_ + 1) % 4;
+                    client_->enqueue(wire::encodeSetTemplate(templateId_));
+                    redrawAll(RefreshMode::Quality);
+                    return;
+                case BtnAction::Undo: doUndo(true); return;
+                case BtnAction::Redo: doRedo(true); return;
+                case BtnAction::Clear: doClear(true); return;
+                case BtnAction::PagePrev: doPagePrev(true); return;
+                case BtnAction::PageNext: doPageNext(true); return;
+                case BtnAction::PageNew: doPageNew(true); return;
+                case BtnAction::FullRefresh: redrawAll(RefreshMode::Full); return;
+                case BtnAction::CloseApp: quitRequested_ = true; return;
+            }
+            syncWetInkTool();
+            client_->enqueue(wire::encodeSetTool(tool_, color_, width_));
+            redrawToolbar(RefreshMode::FastUi);
+            return;
+        }
+    }
+
+    void handleServerCmd(const InboundCmd& cmd) {
+        switch (static_cast<MsgType>(cmd.type)) {
+            case MsgType::SetTool:
+                tool_ = cmd.a;
+                color_ = std::min<uint8_t>(4, cmd.b);
+                width_ = std::clamp(cmd.c / 10.0f, 0.8f, 24.0f);
+                widthIdx_ = (width_ < 2.3f) ? 0 : (width_ < 3.6f ? 1 : 2);
+                syncWetInkTool();
+                redrawToolbar(RefreshMode::FastUi);
+                break;
+            case MsgType::SetTemplate:
+                templateId_ = cmd.a % 4;
+                redrawAll(RefreshMode::Quality);
+                break;
+            case MsgType::CtrlUndo: doUndo(false); break;
+            case MsgType::CtrlRedo: doRedo(false); break;
+            case MsgType::CtrlClear: doClear(false); break;
+            case MsgType::CtrlPagePrev: doPagePrev(false); break;
+            case MsgType::CtrlPageNext: doPageNext(false); break;
+            case MsgType::CtrlPageNew: doPageNew(false); break;
+            default: break;
+        }
+    }
+
+    void eraseLocalAt(float nx, float ny) {
+        bool erasedAny = false;
+        auto& strokes = page().strokes;
+        std::vector<LocalStroke> kept;
+        kept.reserve(strokes.size());
+        for (const auto& s : strokes) {
+            if (strokeHitTest(s, nx, ny, 0.018f)) {
+                if (!eraseMutated_) {
+                    eraseBefore_ = strokes;
+                    eraseMutated_ = true;
+                }
+                erasedAny = true;
+            } else {
+                kept.push_back(s);
+            }
+        }
+        if (erasedAny) {
+            strokes = std::move(kept);
+            redrawCanvas(RefreshMode::FastUi);
+        }
+    }
+
+    void handlePenEvent(const PenEvent& e) {
+        const int W = disp_.width();
+        const int H = disp_.height();
+        const int ch = std::max(1, H - kToolbarH);
+
+        if (e.type == PenEvent::Type::DoubleClick) {
+            if (opts_.doubleClickUndo) doUndo(true);
+            return;
+        }
+
+        // Track rubber-end and side-button proximity so B&W WetInk pauses cleanly for eraser / highlighter
+        if (e.type == PenEvent::Type::Near || e.type == PenEvent::Type::Down) {
+            if (e.eraser != penEraserNear_ || e.button != penButtonNear_) {
+                penEraserNear_ = e.eraser;
+                penButtonNear_ = e.button;
+                syncWetInkTool();
+            }
+        } else if (e.type == PenEvent::Type::Leave) {
+            penTouching_ = false;
+            if (penEraserNear_ || penButtonNear_) {
+                penEraserNear_ = false;
+                penButtonNear_ = false;
+                syncWetInkTool();
+            }
+        }
+
+        if (e.pos.y < kToolbarH) {
+            if (e.type == PenEvent::Type::Down) {
+                penOnToolbar_ = true;
+                penTouching_ = true;
+                handleToolbarTap(e.pos.x, e.pos.y);
+            } else if (e.type == PenEvent::Type::Up || e.type == PenEvent::Type::Leave) {
+                penOnToolbar_ = false;
+                penTouching_ = false;
+            }
+            return;
+        }
+        if (penOnToolbar_) {
+            if (e.type == PenEvent::Type::Up || e.type == PenEvent::Type::Leave) {
+                penOnToolbar_ = false;
+                penTouching_ = false;
+            }
+            return;
+        }
+
+        const float nx = W > 1 ? static_cast<float>(e.pos.x) / (W - 1) : 0.0f;
+        const float ny = ch > 1 ? static_cast<float>(e.pos.y - kToolbarH) / (ch - 1) : 0.0f;
+        const float np = map_.maxPressure > 0 ? static_cast<float>(e.pressure) / map_.maxPressure : 0.65f;
+        uint8_t flags = 0;
+        if (e.eraser) flags |= kFlagEraser;
+        if (e.button) flags |= kFlagButton;
+
+        MsgType mtype = MsgType::PenNear;
+        switch (e.type) {
+            case PenEvent::Type::Near: mtype = MsgType::PenNear; break;
+            case PenEvent::Type::Down: mtype = MsgType::PenDown; break;
+            case PenEvent::Type::Move: mtype = MsgType::PenMove; break;
+            case PenEvent::Type::Up: mtype = MsgType::PenUp; break;
+            case PenEvent::Type::Leave: mtype = MsgType::PenLeave; break;
+            case PenEvent::Type::DoubleClick: return;
+        }
+        client_->enqueue(wire::encodePen(mtype, nx, ny, np, flags, static_cast<uint64_t>(e.t_ms)));
+
+        const bool isErasing = e.eraser || (tool_ == 2);
+
+        if (e.type == PenEvent::Type::Down) {
+            penTouching_ = true;
+            if (isErasing) {
+                localErasing_ = true;
+                eraseMutated_ = false;
+                eraseLocalAt(nx, ny);
+            } else {
+                // Holding stylus side button while touching glass -> instant Highlighter!
+                const uint8_t effTool = e.button ? 1 : tool_;
+                const uint8_t effColor = (effTool == 1 && color_ == 0) ? 2 : color_;
+                activeStroke_ = LocalStroke{effTool, effColor, width_, {{nx, ny, np}}};
+                activeStrokeDirty_ = {};
+                const bool wetDrawingThis = (wet_ != nullptr) && (effTool != 1);
+                if (!wetDrawingThis) {
+                    Rect r = drawLocalStroke(activeStroke_);
+                    activeStrokeDirty_.unite(r);
+                    // Flush first touch immediately so there is ZERO first-stroke delay!
+                    disp_.present(gfx_, r, effTool == 1 ? RefreshMode::Highlight : RefreshMode::Ink);
+                }
+            }
+        } else if (e.type == PenEvent::Type::Move) {
+            if (localErasing_ || isErasing) {
+                localErasing_ = true;
+                eraseLocalAt(nx, ny);
+            } else if (!activeStroke_.pts.empty()) {
+                const auto prev = activeStroke_.pts.back();
+                activeStroke_.pts.push_back({nx, ny, np});
+                const int x0 = canvasX(prev.nx), y0 = canvasY(prev.ny);
+                const int x1 = canvasX(nx), y1 = canvasY(ny);
+                Rect seg = drawLocalSegment(activeStroke_.tool, activeStroke_.color, activeStroke_.width,
+                                            x0, y0, x1, y1, 0.5f * (prev.p + np));
+                activeStrokeDirty_.unite(seg);
+                const bool wetDrawingThis = (wet_ != nullptr) && (activeStroke_.tool != 1);
+                if (!wetDrawingThis) {
+                    if (activeStroke_.tool == 1) pendingHiDirty_.unite(seg);
+                    else pendingInkDirty_.unite(seg);
+                }
+            }
+        } else if (e.type == PenEvent::Type::Up || e.type == PenEvent::Type::Leave) {
+            penTouching_ = false;
+            if (localErasing_) {
+                localErasing_ = false;
+                if (eraseMutated_) {
+                    page().undoSnapshots.push_back(std::move(eraseBefore_));
+                    page().redoSnapshots.clear();
+                    eraseMutated_ = false;
+                }
+            } else if (!activeStroke_.pts.empty()) {
+                pushUndoSnapshot();
+                Rect finalDirty = activeStrokeDirty_;
+                const bool wasHi = (activeStroke_.tool == 1);
+                const bool needsColorSettle = disp_.hasColorPanel() && (activeStroke_.color != 0 || wasHi);
+                page().strokes.push_back(std::move(activeStroke_));
+                activeStroke_ = {};
+                activeStrokeDirty_ = {};
+                lastPenUpMs_ = steadyMs();
+
+                if (!pendingInkDirty_.empty()) {
+                    disp_.present(gfx_, pendingInkDirty_, RefreshMode::Ink);
+                    pendingInkDirty_ = {};
+                }
+                if (!pendingHiDirty_.empty()) {
+                    disp_.present(gfx_, pendingHiDirty_, RefreshMode::Highlight);
+                    pendingHiDirty_ = {};
+                }
+                if (needsColorSettle && !finalDirty.empty()) {
+                    pendingColorSettle_.unite(finalDirty);
+                }
+            }
+        }
+    }
+
+    AppOptions opts_;
+    KindleDisplay& disp_;
+    CanvasGfx gfx_;
+    PenMapping map_;
+    PenDecoder decoder_;
+    std::unique_ptr<WetInk> wet_;
+    std::unique_ptr<NetClient> client_;
+
+    std::vector<LocalPage> pages_;
+    size_t pageIndex_ = 0;
+
+    uint8_t tool_ = 0;
+    uint8_t color_ = 0;
+    int widthIdx_ = 1;
+    float width_ = 2.8f;
+    uint8_t templateId_ = 0;
+
+    std::vector<ToolbarBtn> buttons_;
+    Rect pageCounterRect_{};
+
+    LocalStroke activeStroke_;
+    Rect activeStrokeDirty_{};
+    Rect pendingInkDirty_{};
+    Rect pendingHiDirty_{};
+    Rect pendingColorSettle_{};
+    int64_t lastPenUpMs_ = 0;
+    bool localErasing_ = false;
+    bool eraseMutated_ = false;
+    std::vector<LocalStroke> eraseBefore_;
+    bool penTouching_ = false;
+    bool penOnToolbar_ = false;
+    bool penEraserNear_ = false;
+    bool penButtonNear_ = false;
+    bool quitRequested_ = false;
+};
+
+}  // namespace
+
+int runKindleApp(const AppOptions& opts) {
+    gAppStop.store(false);
+    KindleDisplay disp;
+    if (!disp.ok()) {
+        std::fprintf(stderr, "[slate] X11 display unavailable; pass --shadow for headless mode\n");
+        return 3;
+    }
+    NativeSlateApp app(opts, disp);
+    return app.run();
+}
+
+}  // namespace slate

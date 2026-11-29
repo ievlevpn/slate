@@ -1,0 +1,93 @@
+# Slate Wire Protocol (`SLTE` v1)
+
+Compact, outbound-first binary framing over a single TCP stream (Kindle → Laptop).
+All multi-byte integers are **little-endian**.
+
+## 1. Stream Handshake (`HELLO`, once per connection)
+
+Sent immediately by the Kindle (or simulator) after connecting:
+
+| Offset | Size | Type | Field |
+|---:|---:|---|---|
+| 0 | 4 | `char[4]` | Magic `"SLTE"` (`0x53 0x4C 0x54 0x45`) |
+| 4 | 1 | `u8` | Protocol version (`1`) |
+| 5 | 1 | `u8` | Flags (`bit 0`: shadow mode) |
+| 6 | 2 | `u16` | Logical canvas width in px (after rotation) |
+| 8 | 2 | `u16` | Logical canvas height in px (after rotation) |
+| 10 | 2 | `u16` | Maximum pressure value (e.g. `4095`; `0` = binary pressure) |
+| 12 | 2 | `u16` | Device name length `N` (bytes, UTF-8, `0..128`) |
+| 14 | `N` | `u8[N]` | Device name (e.g. `"Kindle Scribe"`) |
+
+## 2. Event Frames
+
+After `HELLO`, the stream carries framed messages:
+
+| Offset | Size | Type | Field |
+|---:|---:|---|---|
+| 0 | 1 | `u8` | Message type |
+| 1 | `L` | bytes | Fixed-size payload determined by type |
+
+### Pen Event Frames (`16` bytes total: `1` type + `15` payload)
+
+Types:
+- `0x01` — `PEN_NEAR` (hovering in range; used for live cursor & laser pointer)
+- `0x02` — `PEN_DOWN` (tip touches glass; starts a stroke)
+- `0x03` — `PEN_MOVE` (tip moving on glass; extends stroke)
+- `0x04` — `PEN_UP` (tip lifted; commits stroke)
+- `0x05` — `PEN_LEAVE` (stylus left EMR sensing range)
+
+Payload (`15` bytes):
+
+| Offset | Size | Type | Field |
+|---:|---:|---|---|
+| 1 | 2 | `u16` | `x` in `0..65535` (normalized `0.0..1.0` across canvas width) |
+| 3 | 2 | `u16` | `y` in `0..65535` (normalized `0.0..1.0` across canvas height) |
+| 5 | 2 | `u16` | `pressure` in `0..65535` (normalized `0.0..1.0`) |
+| 7 | 1 | `u8` | `flags`: `bit 0` = eraser end, `bit 1` = side button (laser when hovering) |
+| 8 | 8 | `u64` | Monotonic timestamp in milliseconds |
+
+Why normalized `u16` coordinates?
+- Resolution-independent across Scribe generations (1860×2480, Colorsoft, etc.) and aspect ratios while preserving sub-pixel precision (`1/65535` ≈ `0.03 px`).
+- Fixed 16-byte wire size: at 180 Hz EMR sampling, peak continuous writing uses **< 3 KB/s**.
+
+### Control Frames (`1` byte total, no payload)
+
+- `0x10` — `CTRL_UNDO`
+- `0x11` — `CTRL_REDO`
+- `0x12` — `CTRL_CLEAR`
+- `0x13` — `CTRL_PAGE_NEXT`
+- `0x14` — `CTRL_PAGE_PREV`
+- `0x15` — `CTRL_PAGE_NEW`
+- `0x1F` — `CTRL_PING` (keepalive)
+
+### Tool Frame (`4` bytes total: `1` type + `3` payload)
+
+- `0x20` — `SET_TOOL`
+  - `u8 tool`: `0` = pen, `1` = highlighter, `2` = eraser, `3` = marker, `4` = pencil
+  - `u8 color_idx`: semantic palette slot (`0` = primary chalk/ink, `1` = accent blue, `2` = accent gold, `3` = accent coral, `4` = accent mint)
+  - `u8 width_10x`: nominal stroke width × 10 (e.g. `28` = `2.8`)
+
+### Canvas Resize / Rotation Frame (`5` bytes total: `1` type + `4` payload)
+
+- `0x21` — `SET_CANVAS`
+  - `u16 width`: new logical canvas width in px (after device rotation)
+  - `u16 height`: new logical canvas height in px (after device rotation)
+
+### Device Status Telemetry Frame (`4` bytes total: `1` type + `3` payload)
+
+- `0x22` — `DEVICE_STATUS`
+  - `u8 battery_pct`: `0..100` (`255` = unknown)
+  - `i8 rssi_dbm`: Wi-Fi RSSI in dBm (`0` = unknown)
+  - `u8 flags`: `bit 0` = charging
+
+### Template Frame (`2` bytes total: `1` type + `1` payload)
+
+- `0x23` — `SET_TEMPLATE`
+  - `u8 template_id`: `0` = blank, `1` = ruled, `2` = dots, `3` = graph
+
+> Control (`0x10`–`0x15`), `SET_TOOL` (`0x20`), and `SET_TEMPLATE` (`0x23`) frames are **bi-directional**: the laptop server echoes browser UI changes back over the same TCP socket to keep the native Kindle app in sync.
+
+## 3. Transport Notes
+
+- The Kindle always dials **out** to the laptop (`TCP_NODELAY` enabled) so Kindle's default inbound firewall (`iptables`) requires zero changes.
+- Supports direct **USB networking** (`192.168.15.201:9876`, `< 1 ms` latency + charging), **LAN Wi-Fi**, or **Tailscale SOCKS5h** (`ALL_PROXY=socks5h://127.0.0.1:1055` for rootless Scribe Colorsoft).

@@ -1,0 +1,381 @@
+#include "net_client.h"
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace slate {
+
+namespace {
+
+constexpr size_t kMaxQueueFrames = 4096;
+
+int64_t steadyMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+bool pollInbound(int fd, std::vector<uint8_t>& rxBuf, std::vector<InboundCmd>& outCmds) {
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLHUP | POLLERR;
+    if (::poll(&pfd, 1, 0) <= 0) return true;
+    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return false;
+    if (pfd.revents & POLLIN) {
+        uint8_t tmp[256];
+        for (;;) {
+            ssize_t n = ::recv(fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+            if (n == 0) return false;
+            if (n < 0) break;
+            rxBuf.insert(rxBuf.end(), tmp, tmp + n);
+        }
+        size_t off = 0;
+        while (off < rxBuf.size()) {
+            const uint8_t t = rxBuf[off];
+            size_t need = 1;
+            if (t == 0x20) need = 4;       // SET_TOOL
+            else if (t == 0x23) need = 2;  // SET_TEMPLATE
+            if (off + need > rxBuf.size()) break;
+            InboundCmd cmd{};
+            cmd.type = t;
+            if (need >= 2) cmd.a = rxBuf[off + 1];
+            if (need >= 3) cmd.b = rxBuf[off + 2];
+            if (need >= 4) cmd.c = rxBuf[off + 3];
+            outCmds.push_back(cmd);
+            off += need;
+        }
+        if (off > 0) rxBuf.erase(rxBuf.begin(), rxBuf.begin() + static_cast<std::ptrdiff_t>(off));
+    }
+    return true;
+}
+
+bool parseSocks5Url(const std::string& url, std::string& host, uint16_t& port) {
+    std::string rest = url;
+    if (rest.rfind("socks5h://", 0) == 0) rest = rest.substr(10);
+    else if (rest.rfind("socks5://", 0) == 0) rest = rest.substr(9);
+    else return false;
+    // Strip optional trailing slash
+    while (!rest.empty() && rest.back() == '/') rest.pop_back();
+    return parseHostPort(rest, host, port, 1080);
+}
+
+void tuneSocket(int fd) {
+    int one = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    timeval tv{};
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
+}  // namespace
+
+bool parseHostPort(const std::string& spec, std::string& host, uint16_t& port, uint16_t defaultPort) {
+    if (spec.empty()) return false;
+    port = defaultPort;
+    if (spec.front() == '[') {
+        const auto close = spec.find(']');
+        if (close == std::string::npos) return false;
+        host = spec.substr(1, close - 1);
+        if (close + 1 < spec.size() && spec[close + 1] == ':') {
+            int p = std::atoi(spec.c_str() + close + 2);
+            if (p <= 0 || p > 65535) return false;
+            port = static_cast<uint16_t>(p);
+        }
+        return !host.empty();
+    }
+    const auto colon = spec.rfind(':');
+    if (colon != std::string::npos && spec.find(':') == colon) {
+        host = spec.substr(0, colon);
+        int p = std::atoi(spec.c_str() + colon + 1);
+        if (p <= 0 || p > 65535) return false;
+        port = static_cast<uint16_t>(p);
+    } else {
+        host = spec;
+    }
+    return !host.empty();
+}
+
+NetClient::NetClient(NetConfig cfg, std::vector<uint8_t> helloFrame)
+    : cfg_(std::move(cfg)), hello_(std::move(helloFrame)), lastConnectedMs_(steadyMs()) {}
+
+NetClient::~NetClient() {
+    stop();
+}
+
+void NetClient::start() {
+    stop_ = false;
+    lastConnectedMs_.store(steadyMs());
+    thread_ = std::thread(&NetClient::run, this);
+}
+
+void NetClient::stop() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+    emptyCv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+}
+
+void NetClient::updateHello(std::vector<uint8_t> helloFrame) {
+    std::lock_guard<std::mutex> lk(mu_);
+    hello_ = std::move(helloFrame);
+}
+
+int64_t NetClient::disconnectedMs() const {
+    if (connected_.load()) return 0;
+    const int64_t delta = steadyMs() - lastConnectedMs_.load();
+    return delta > 0 ? delta : 0;
+}
+
+std::vector<InboundCmd> NetClient::drainInbound() {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<InboundCmd> out;
+    out.swap(inbound_);
+    return out;
+}
+
+void NetClient::enqueue(std::vector<uint8_t> frame) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (queue_.size() >= kMaxQueueFrames) queue_.pop_front();
+        queue_.push_back(std::move(frame));
+    }
+    cv_.notify_one();
+}
+
+bool NetClient::flush(int timeoutMs) {
+    std::unique_lock<std::mutex> lk(mu_);
+    return emptyCv_.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {
+        return stop_ || (queue_.empty() && !sending_);
+    });
+}
+
+bool NetClient::sendAll(int fd, const uint8_t* data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        int flags = 0;
+#ifdef MSG_NOSIGNAL
+        flags = MSG_NOSIGNAL;
+#endif
+        ssize_t n = ::send(fd, data + off, len - off, flags);
+        if (n <= 0) return false;
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool NetClient::recvAll(int fd, uint8_t* data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = ::recv(fd, data + off, len - off, 0);
+        if (n <= 0) return false;
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+int NetClient::connectRaw(const std::string& host, uint16_t port) {
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char portStr[16];
+    std::snprintf(portStr, sizeof(portStr), "%u", static_cast<unsigned>(port));
+
+    addrinfo* res = nullptr;
+    if (::getaddrinfo(host.c_str(), portStr, &hints, &res) != 0 || !res) return -1;
+
+    int fd = -1;
+    for (addrinfo* p = res; p; p = p->ai_next) {
+        fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (fd < 0) continue;
+        tuneSocket(fd);
+        if (::connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
+        ::close(fd);
+        fd = -1;
+    }
+    ::freeaddrinfo(res);
+    return fd;
+}
+
+int NetClient::connectViaSocks5(const std::string& proxyHost, uint16_t proxyPort,
+                                const std::string& targetHost, uint16_t targetPort) {
+    if (targetHost.size() > 255) return -1;
+    int fd = connectRaw(proxyHost, proxyPort);
+    if (fd < 0) return -1;
+
+    // 1. Greeting: VER=5, NMETHODS=1, NO AUTH (0x00)
+    const uint8_t greet[3] = {0x05, 0x01, 0x00};
+    uint8_t greetResp[2] = {};
+    if (!sendAll(fd, greet, sizeof(greet)) || !recvAll(fd, greetResp, sizeof(greetResp)) ||
+        greetResp[0] != 0x05 || greetResp[1] != 0x00) {
+        ::close(fd);
+        return -1;
+    }
+
+    // 2. CONNECT request using ATYP=DOMAINNAME (0x03) so proxy resolves MagicDNS / hostnames
+    std::vector<uint8_t> req;
+    req.reserve(7 + targetHost.size());
+    req.push_back(0x05);
+    req.push_back(0x01);  // CONNECT
+    req.push_back(0x00);  // RSV
+    req.push_back(0x03);  // DOMAINNAME
+    req.push_back(static_cast<uint8_t>(targetHost.size()));
+    req.insert(req.end(), targetHost.begin(), targetHost.end());
+    req.push_back(static_cast<uint8_t>((targetPort >> 8) & 0xFF));
+    req.push_back(static_cast<uint8_t>(targetPort & 0xFF));
+
+    uint8_t respHead[4] = {};
+    if (!sendAll(fd, req.data(), req.size()) || !recvAll(fd, respHead, sizeof(respHead)) ||
+        respHead[0] != 0x05 || respHead[1] != 0x00) {
+        ::close(fd);
+        return -1;
+    }
+
+    // Drain BND.ADDR + BND.PORT
+    size_t skip = 0;
+    if (respHead[3] == 0x01) skip = 4 + 2;
+    else if (respHead[3] == 0x04) skip = 16 + 2;
+    else if (respHead[3] == 0x03) {
+        uint8_t dlen = 0;
+        if (!recvAll(fd, &dlen, 1)) {
+            ::close(fd);
+            return -1;
+        }
+        skip = static_cast<size_t>(dlen) + 2;
+    }
+    if (skip > 0) {
+        std::vector<uint8_t> drain(skip);
+        if (!recvAll(fd, drain.data(), drain.size())) {
+            ::close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
+int NetClient::openSocket() {
+    if (!cfg_.proxyUrl.empty()) {
+        std::string pHost;
+        uint16_t pPort = 1080;
+        if (parseSocks5Url(cfg_.proxyUrl, pHost, pPort)) {
+            return connectViaSocks5(pHost, pPort, cfg_.host, cfg_.port);
+        }
+    }
+    return connectRaw(cfg_.host, cfg_.port);
+}
+
+void NetClient::run() {
+    int backoffMs = 400;
+    while (true) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_) break;
+        }
+        int fd = openSocket();
+        if (fd < 0) {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait_for(lk, std::chrono::milliseconds(backoffMs), [&] { return stop_; });
+            backoffMs = std::min(backoffMs * 2, 4000);
+            continue;
+        }
+
+        std::vector<uint8_t> helloCopy;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            helloCopy = hello_;
+        }
+        if (!sendAll(fd, helloCopy.data(), helloCopy.size())) {
+            ::close(fd);
+            continue;
+        }
+
+        backoffMs = 400;
+        connected_.store(true);
+        everConnected_.store(true);
+        lastConnectedMs_.store(steadyMs());
+        std::fprintf(stderr, "[slate] connected to %s:%u%s\n", cfg_.host.c_str(),
+                     static_cast<unsigned>(cfg_.port),
+                     cfg_.proxyUrl.empty() ? "" : (" via " + cfg_.proxyUrl).c_str());
+
+        bool alive = true;
+        int idleTicks = 0;
+        std::vector<uint8_t> rxBuf;
+        while (alive) {
+            std::vector<std::vector<uint8_t>> batch;
+            std::vector<InboundCmd> freshCmds;
+            if (!pollInbound(fd, rxBuf, freshCmds)) {
+                alive = false;
+                break;
+            }
+            if (!freshCmds.empty()) {
+                std::lock_guard<std::mutex> lk(mu_);
+                inbound_.insert(inbound_.end(), freshCmds.begin(), freshCmds.end());
+            }
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait_for(lk, std::chrono::milliseconds(150), [&] { return stop_ || !queue_.empty(); });
+                if (stop_ && queue_.empty()) {
+                    alive = false;
+                    break;
+                }
+                if (queue_.empty()) {
+                    if (++idleTicks >= 50) {  // ~7.5 s keepalive
+                        idleTicks = 0;
+                        batch.push_back({0x1F});
+                    } else {
+                        continue;
+                    }
+                } else {
+                    idleTicks = 0;
+                    sending_ = true;
+                    while (!queue_.empty() && batch.size() < 64) {
+                        batch.push_back(std::move(queue_.front()));
+                        queue_.pop_front();
+                    }
+                }
+            }
+
+            // Coalesce batch into a single write for minimal packet overhead
+            std::vector<uint8_t> wireBuf;
+            size_t total = 0;
+            for (const auto& f : batch) total += f.size();
+            wireBuf.reserve(total);
+            for (const auto& f : batch) wireBuf.insert(wireBuf.end(), f.begin(), f.end());
+
+            if (!wireBuf.empty() && !sendAll(fd, wireBuf.data(), wireBuf.size())) {
+                alive = false;
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                sending_ = false;
+                if (queue_.empty()) emptyCv_.notify_all();
+            }
+        }
+
+        connected_.store(false);
+        lastConnectedMs_.store(steadyMs());
+        ::close(fd);
+        std::fprintf(stderr, "[slate] disconnected\n");
+    }
+}
+
+}  // namespace slate

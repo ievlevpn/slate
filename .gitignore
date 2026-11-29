@@ -1,0 +1,18 @@
+# Build outputs
+kindle/slate-sim
+kindle/slate-kindle
+kindle/test-pen-decoder
+kindle/*.o
+kindle/build/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# macOS / Editors
+.DS_Store
+*.swp
+.vscode/
+.idea/

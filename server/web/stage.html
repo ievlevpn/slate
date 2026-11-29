@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Slate — Stage</title>
+<link rel="stylesheet" href="/styles/slate.css" />
+</head>
+<body class="stage-mode" data-theme="slate">
+<div id="stage">
+  <div id="boards-wrap">
+    <div id="ref-pane" class="board-pane ref-pane hidden">
+      <canvas id="ref-bg"></canvas>
+      <canvas id="ref-ink"></canvas>
+    </div>
+    <div id="live-pane" class="board-pane live-pane">
+      <canvas id="live-bg"></canvas>
+      <canvas id="live-ink"></canvas>
+      <canvas id="live-fx" class="fx-layer"></canvas>
+    </div>
+  </div>
+</div>
+<script type="module" src="/js/stage_app.js"></script>
+</body>
+</html>
