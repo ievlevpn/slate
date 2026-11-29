@@ -60,27 +60,37 @@ cd slate
 
 ### 2. Connect Your Kindle Scribe
 
-Download the prebuilt `slate-kindle` binary from the [latest GitHub Release](https://github.com/ievlevpn/slate/releases/latest) into `kindle/slate-kindle` (or cross-compile it yourself — see [Building from Source](#building-from-source)), then run:
-
 ```bash
 ./bin/slate
 ```
 
 On your first run, `./bin/slate`:
-1. **Auto-discovers** a plugged-in USB Scribe (`192.168.15.244`) or any online Scribe on Tailscale — or walks you through a 10-second interactive setup (`./bin/slate setup`), saving your preference to `~/.slate/config`.
-2. **Automatically installs** `/mnt/us/slate/` on the Kindle if it isn't there yet.
-3. **Starts the laptop server**, opens **Presenter Studio** (`http://127.0.0.1:9877/`), and launches the native **Slate Canvas App** on your Scribe.
+1. **Auto-downloads** the prebuilt `slate-kindle` ARM binary from the latest GitHub Release (no Docker required).
+2. **Auto-discovers** a plugged-in USB Scribe (`192.168.15.244`) or any online Scribe on Tailscale — or walks you through a 10-second interactive setup (`./bin/slate setup`), saving your preference to `~/.slate/config`.
+3. **Automatically installs (and keeps updated)** `/mnt/us/slate/` on the Kindle whenever the binary changes.
+4. **Starts the laptop server**, opens **Presenter Studio** (`http://127.0.0.1:9877/`), and launches the native **Slate Canvas App** on your Scribe.
+
+### Updating
+
+Run one command from your laptop to update both sides:
+
+```bash
+./bin/slate update
+```
+
+This pulls the latest code, downloads the latest prebuilt `slate-kindle` release binary, and pushes it to your Scribe (immediately if awake, or automatically on your next `./bin/slate` launch).
 
 ### Common Commands
 
 ```bash
 ./bin/slate                # Start native Kindle Slate App + Mac Studio (Ctrl+C stops both)
+./bin/slate update         # Pull latest release & auto-update Kindle binary
 ./bin/slate setup          # Configure or switch Kindle Scribe host & transport
 ./bin/slate --shadow       # Backup Shadow Mode (write in Kindle Notebook or Zotero)
 ./bin/slate --usb          # Stream over USB networking (<1 ms latency + charges Scribe)
 ./bin/slate --tailscale    # Stream over Tailscale SOCKS5h
 ./bin/slate --kindle H     # Target a specific SSH host (e.g. root@192.168.15.244)
-./bin/slate deploy         # Update /mnt/us/slate/ on your Kindle
+./bin/slate deploy         # Push binary to Kindle (--rebuild cross-compiles via Docker)
 ./bin/slate stop           # Force-stop both Kindle and laptop cleanly
 ```
 

@@ -2,9 +2,10 @@
 # One-command launcher & setup wizard for Slate (Laptop <-> Kindle Scribe).
 #
 # Usage:
-#   ./bin/slate               Start Slate (auto-discovers Scribe or runs first-time setup)
+#   ./bin/slate               Start Slate (auto-discovers Scribe, auto-syncs binary if updated)
 #   ./bin/slate setup         Configure/change your Kindle Scribe SSH target & transport
-#   ./bin/slate deploy        Copy slate-kindle to /mnt/us/slate/ (builds via Docker if needed)
+#   ./bin/slate update        Pull latest release from GitHub & update Kindle binary
+#   ./bin/slate deploy        Copy slate-kindle to /mnt/us/slate/ (--rebuild compiles via Docker)
 #   ./bin/slate --shadow      Backup Shadow Mode (stream underneath Kindle Notebook / Zotero)
 #   ./bin/slate --usb         Route strokes over USB networking (192.168.15.201)
 #   ./bin/slate --tailscale   Route strokes over Tailscale SOCKS5h
@@ -48,7 +49,7 @@ EXTRA_KINDLE_ARGS=()
 
 if [[ $# -gt 0 ]]; then
     case "$1" in
-        start|stop|deploy|demo|setup|help|-h|--help)
+        start|stop|deploy|demo|setup|update|help|-h|--help)
             CMD="$1"
             shift
             ;;
@@ -241,20 +242,67 @@ detect_target_ip() {
     esac
 }
 
+RELEASE_URL="${SLATE_RELEASE_URL:-https://github.com/ievlevpn/slate/releases/latest/download/slate-kindle-armhf.tar.gz}"
+
+local_binary_hash() {
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$ROOT/kindle/slate-kindle" "$ROOT/kindle/launch-slate.sh" | shasum -a 256 | awk '{print $1}'
+    elif command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$ROOT/kindle/slate-kindle" "$ROOT/kindle/launch-slate.sh" | sha256sum | awk '{print $1}'
+    else
+        wc -c < "$ROOT/kindle/slate-kindle" | tr -d ' '
+    fi
+}
+
+download_prebuilt_kindle() {
+    echo "[slate] downloading prebuilt Kindle binary from GitHub Releases..."
+    local tmp_tgz
+    tmp_tgz="$(mktemp /tmp/slate-kindle-XXXXXX.tar.gz)"
+    if curl -fsSL "$RELEASE_URL" -o "$tmp_tgz"; then
+        tar -xzf "$tmp_tgz" -C "$ROOT/kindle"
+        chmod +x "$ROOT/kindle/slate-kindle" "$ROOT/kindle/launch-slate.sh"
+        rm -f "$tmp_tgz"
+        echo "[slate] downloaded kindle/slate-kindle."
+        return 0
+    fi
+    rm -f "$tmp_tgz"
+    return 1
+}
+
 ensure_kindle_binary_local() {
-    if [[ "$FORCE_REBUILD" -eq 1 || ! -x "$ROOT/kindle/slate-kindle" ]]; then
+    if [[ "$FORCE_REBUILD" -eq 1 ]]; then
         echo "[slate] cross-compiling kindle/slate-kindle..."
         make -C "$ROOT/kindle" kindle
+        return
+    fi
+    if [[ ! -x "$ROOT/kindle/slate-kindle" ]]; then
+        if ! download_prebuilt_kindle; then
+            echo "[slate] download failed; falling back to local Docker cross-compile..."
+            make -C "$ROOT/kindle" kindle
+        fi
     fi
 }
 
 deploy_to_kindle() {
     ensure_kindle_binary_local
+    local stamp
+    stamp="$(local_binary_hash)"
     echo "[slate] deploying to $KINDLE_HOST:/mnt/us/slate/..."
     ssh -o ConnectTimeout=8 "$KINDLE_HOST" 'mkdir -p /mnt/us/slate'
     COPYFILE_DISABLE=1 tar -C "$ROOT/kindle" -cf - slate-kindle launch-slate.sh \
-        | ssh "$KINDLE_HOST" 'rm -f /mnt/us/slate/._* && tar -C /mnt/us/slate -xf -'
+        | ssh "$KINDLE_HOST" "rm -f /mnt/us/slate/._* && tar -C /mnt/us/slate -xf - && printf '%s\n' '$stamp' > /mnt/us/slate/.stamp"
     echo "[slate] deployed to $KINDLE_HOST."
+}
+
+sync_kindle_if_needed() {
+    ensure_kindle_binary_local
+    local want got
+    want="$(local_binary_hash)"
+    got="$(ssh -o ConnectTimeout=8 "$KINDLE_HOST" 'cat /mnt/us/slate/.stamp 2>/dev/null || true' 2>/dev/null || true)"
+    if [[ "$got" != "$want" ]]; then
+        echo "[slate] syncing updated Slate binary to $KINDLE_HOST..."
+        deploy_to_kindle
+    fi
 }
 
 stop_remote() {
@@ -305,6 +353,23 @@ case "$CMD" in
         exit 0
         ;;
 
+    update)
+        echo "[slate] checking for updates..."
+        if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            git -C "$ROOT" pull --ff-only || echo "[slate] warning: git pull skipped (local changes?)"
+        fi
+        if ! download_prebuilt_kindle; then
+            echo "[slate] warning: could not download prebuilt binary; use './bin/slate deploy --rebuild' to build locally" >&2
+        fi
+        if [[ -n "$KINDLE_HOST" ]]; then
+            echo "[slate] pushing update to $KINDLE_HOST (if awake)..."
+            deploy_to_kindle 2>/dev/null || echo "[slate] Kindle asleep — new binary will auto-sync on next './bin/slate' launch."
+        else
+            echo "[slate] updated locally — new binary will auto-sync to your Scribe on next './bin/slate' launch."
+        fi
+        exit 0
+        ;;
+
     deploy)
         resolve_kindle_host
         deploy_to_kindle
@@ -342,11 +407,8 @@ if [[ -z "$TARGET_IP" ]]; then
     exit 1
 fi
 
-# First-time convenience: if /mnt/us/slate/slate-kindle isn't on the Kindle yet, deploy automatically!
-if ! ssh -o ConnectTimeout=8 "$KINDLE_HOST" 'test -f /mnt/us/slate/slate-kindle && test -f /mnt/us/slate/launch-slate.sh' 2>/dev/null; then
-    echo "[slate] first connection to $KINDLE_HOST — installing /mnt/us/slate/..."
-    deploy_to_kindle
-fi
+# Auto-install or auto-update /mnt/us/slate/ whenever local binary changed
+sync_kindle_if_needed
 
 SERVER_PID=""
 SSH_PID=""
