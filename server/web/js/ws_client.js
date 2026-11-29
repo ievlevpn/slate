@@ -4,6 +4,8 @@ export class SlateStore {
   constructor() {
     this.ws = null;
     this.wsOpen = false;
+    this.everConnected = false;
+    this._reconnectTimer = null;
     this.session = { id: "", title: "Slate" };
     this.device = { connected: false, name: "", width: 1860, height: 2480, shadow: true, events: 0, battery: null, charging: false };
     this.tool = { tool: "pen", color: 0, width: 2.8 };
@@ -48,17 +50,31 @@ export class SlateStore {
   }
 
   connect() {
+    clearTimeout(this._reconnectTimer);
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${proto}//${location.host}/ws`);
     this.ws = ws;
+    // If a stale browser tab stalls during handshake, retry promptly instead of waiting 15-30s
+    const connectGuard = setTimeout(() => {
+      if (ws.readyState === WebSocket.CONNECTING) {
+        try { ws.close(); } catch {}
+      }
+    }, 2500);
     ws.onopen = () => {
+      clearTimeout(connectGuard);
       this.wsOpen = true;
+      this.everConnected = true;
       this.emit("status");
     };
     ws.onclose = () => {
+      clearTimeout(connectGuard);
       this.wsOpen = false;
       this.emit("status");
-      setTimeout(() => this.connect(), 1000);
+      this._reconnectTimer = setTimeout(() => this.connect(), 800);
+    };
+    ws.onerror = () => {
+      clearTimeout(connectGuard);
+      try { ws.close(); } catch {}
     };
     ws.onmessage = (ev) => {
       let msg;

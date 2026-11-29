@@ -84,8 +84,8 @@ function updateUI() {
 
   // Device status pill + battery telemetry
   if (!store.wsOpen) {
-    statusDot.className = "dot offline";
-    statusTitle.textContent = "Reconnecting…";
+    statusDot.className = store.everConnected ? "dot offline" : "dot";
+    statusTitle.textContent = store.everConnected ? "Reconnecting…" : "Connecting…";
     statusMeta.textContent = "";
     batteryBadge.classList.remove("visible");
   } else if (device.connected) {
