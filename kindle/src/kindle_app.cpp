@@ -348,7 +348,8 @@ public:
         if (opts_.keepAwake) touchKeepAwake();
         int pwrFd = openPowerKey();
 
-        // Prime initial telemetry for the clock/battery pill
+        // Prime initial telemetry & orientation state
+        landscape_ = (disp_.width() > disp_.height());
         const auto initTel = readDeviceTelemetry();
         batteryPct_ = initTel.batteryPct;
         charging_ = initTel.charging;
@@ -486,6 +487,7 @@ public:
             if (closed) break;
             if (resized) {
                 gfx_.resize(disp_.width(), disp_.height());
+                landscape_ = (disp_.width() > disp_.height());
                 if (opts_.rawPen) {
                     map_.quarterTurns = readFbQuarterTurns();
                     decoder_.setMapping(map_);
@@ -505,14 +507,16 @@ public:
                 redrawAll(RefreshMode::Quality);
             }
             for (const auto& t : touches) {
-                if (t.type == TouchEvent::Type::Down && !penTouching_) {
-                    if (handleUiTap(t.x, t.y)) {
+                // Ignore X11 ButtonPress synthesized from stylus taps (already handled via raw Wacom evdev!)
+                if (t.type == TouchEvent::Type::Down && !penTouching_ && !penInRange_ &&
+                    (now - lastPenEventMs_ >= 400)) {
+                    if (handleUiTap(t.x, t.y, now)) {
                         lastActivityMs = now;
                     }
                 }
             }
 
-            // Pen input (highest priority; also updates palm rejection cooldown)
+            // Pen input (highest priority; also updates palm rejection & X11 dedup cooldown)
             if (penSlot >= 0 && (pfds[penSlot].revents & POLLIN)) {
                 for (;;) {
                     ssize_t n = ::read(penFd, buf, sizeof buf);
@@ -521,6 +525,7 @@ public:
                         auto evs = decoder_.feed(buf[i].type, buf[i].code, buf[i].value, now);
                         if (!evs.empty()) {
                             lastActivityMs = now;
+                            lastPenEventMs_ = now;
                             touchGestures_.suppressUntil(now + 380);
                         }
                         for (const auto& pe : evs) handlePenEvent(pe);
@@ -1271,8 +1276,12 @@ private:
         redrawAll(RefreshMode::Quality);
     }
 
-    bool handleUiTap(int x, int y) {
+    bool handleUiTap(int x, int y, int64_t nowMs) {
+        // Debounce rapid duplicate taps (e.g., bouncy finger contact or overlapping evdev/X11)
+        if (nowMs - lastUiTapMs_ < 180) return true;
+
         if (moreOpen_) {
+            lastUiTapMs_ = nowMs;
             if (moreMenuRect_.contains(x, y)) {
                 for (const auto& mb : menuButtons_) {
                     if (!mb.rect.contains(x, y)) continue;
@@ -1296,7 +1305,7 @@ private:
                             return true;
                         case BtnAction::MenuToggleSnap:
                             snapEnabled_ = !snapEnabled_;
-                            redrawCanvas(RefreshMode::FastUi);
+                            redrawAll(RefreshMode::FastUi);
                             return true;
                         case BtnAction::MenuFullRefresh:
                             redrawAll(RefreshMode::Full);
@@ -1315,6 +1324,7 @@ private:
 
         if (toolbarHidden_) {
             if (collapsedPillRect_.contains(x, y)) {
+                lastUiTapMs_ = nowMs;
                 toolbarHidden_ = false;
                 redrawAll(RefreshMode::FastUi);
                 return true;
@@ -1323,6 +1333,7 @@ private:
         }
 
         if (y >= kToolbarH) return false;
+        lastUiTapMs_ = nowMs;
         handleToolbarTap(x, y);
         return true;
     }
@@ -1625,14 +1636,16 @@ private:
             return;
         }
 
-        // Track rubber-end and side-button proximity so B&W WetInk pauses cleanly
-        if (e.type == PenEvent::Type::Near || e.type == PenEvent::Type::Down) {
+        // Track proximity, rubber-end, and side-button state
+        if (e.type == PenEvent::Type::Near || e.type == PenEvent::Type::Down || e.type == PenEvent::Type::Move) {
+            penInRange_ = true;
             if (e.eraser != penEraserNear_ || e.button != penButtonNear_) {
                 penEraserNear_ = e.eraser;
                 penButtonNear_ = e.button;
                 syncWetInkTool();
             }
         } else if (e.type == PenEvent::Type::Leave) {
+            penInRange_ = false;
             penTouching_ = false;
             if (penEraserNear_ || penButtonNear_) {
                 penEraserNear_ = false;
@@ -1641,15 +1654,13 @@ private:
             }
         }
 
-        // Tap on toolbar / collapsed pill / open `...` popover with stylus
-        const bool inUiZone = moreOpen_ ||
-                              (toolbarHidden_ ? collapsedPillRect_.contains(e.pos.x, e.pos.y)
-                                              : (e.pos.y < kToolbarH));
+        // Tap on toolbar / collapsed pill / open `...` popover with stylus (or top margin when bar hidden)
+        const bool inUiZone = moreOpen_ || (e.pos.y < kToolbarH);
         if (inUiZone) {
             if (e.type == PenEvent::Type::Down) {
                 penOnToolbar_ = true;
                 penTouching_ = true;
-                handleUiTap(e.pos.x, e.pos.y);
+                handleUiTap(e.pos.x, e.pos.y, e.t_ms);
             } else if (e.type == PenEvent::Type::Up || e.type == PenEvent::Type::Leave) {
                 penOnToolbar_ = false;
                 penTouching_ = false;
@@ -1858,10 +1869,13 @@ private:
     bool localErasing_ = false;
     bool eraseMutated_ = false;
     std::vector<LocalStroke> eraseBefore_;
+    bool penInRange_ = false;
     bool penTouching_ = false;
     bool penOnToolbar_ = false;
     bool penEraserNear_ = false;
     bool penButtonNear_ = false;
+    int64_t lastPenEventMs_ = 0;
+    int64_t lastUiTapMs_ = 0;
     bool quitRequested_ = false;
 };
 
