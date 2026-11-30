@@ -32,8 +32,12 @@ enum class MsgType : uint8_t {
     SetTemplate = 0x23,
     SnapStroke = 0x24,
     MoveStrokes = 0x25,
+    PageGoto = 0x26,
+    PageDelete = 0x27,
+    ReqOverview = 0x28,
     SyncPage = 0x30,
     SyncBackdrop = 0x31,
+    SyncOverview = 0x32,
 };
 
 constexpr uint8_t kFlagEraser = 0x01;
@@ -163,6 +167,31 @@ inline std::vector<uint8_t> encodeMoveStrokes(float dx, float dy, const std::vec
     putU16(buf, static_cast<uint16_t>(qy));
     putU16(buf, cnt);
     for (uint16_t i = 0; i < cnt; ++i) putU16(buf, indices[i]);
+    return buf;
+}
+
+inline std::vector<uint8_t> encodePageGoto(uint16_t pageIndex) {
+    std::vector<uint8_t> buf;
+    buf.reserve(3);
+    buf.push_back(static_cast<uint8_t>(MsgType::PageGoto));
+    putU16(buf, pageIndex);
+    return buf;
+}
+
+inline std::vector<uint8_t> encodePageDelete(uint16_t pageIndex) {
+    std::vector<uint8_t> buf;
+    buf.reserve(3);
+    buf.push_back(static_cast<uint8_t>(MsgType::PageDelete));
+    putU16(buf, pageIndex);
+    return buf;
+}
+
+inline std::vector<uint8_t> encodeReqOverview(uint16_t offset, uint16_t limit) {
+    std::vector<uint8_t> buf;
+    buf.reserve(5);
+    buf.push_back(static_cast<uint8_t>(MsgType::ReqOverview));
+    putU16(buf, offset);
+    putU16(buf, limit);
     return buf;
 }
 

@@ -32,11 +32,14 @@ from .protocol import (
     MSG_CTRL_UNDO,
     MSG_DEVICE_STATUS,
     MSG_MOVE_STROKES,
+    MSG_PAGE_DELETE,
+    MSG_PAGE_GOTO,
     MSG_PEN_DOWN,
     MSG_PEN_LEAVE,
     MSG_PEN_MOVE,
     MSG_PEN_NEAR,
     MSG_PEN_UP,
+    MSG_REQ_OVERVIEW,
     MSG_SET_CANVAS,
     MSG_SET_TEMPLATE,
     MSG_SET_TOOL,
@@ -44,6 +47,7 @@ from .protocol import (
     PROTO_VERSION,
     TEMPLATE_NAMES,
     pack_sync_backdrop_frame,
+    pack_sync_overview_frame,
     pack_sync_page_frame,
     pack_template_frame,
     pack_tool_frame,
@@ -97,6 +101,7 @@ class SlateServer:
         self._active_device_writer: asyncio.StreamWriter | None = None
         self._last_synced_backdrop: Any = None
         self._backdrop_cache: dict[Any, bytes] = {}
+        self._thumb_cache: dict[Any, tuple[int, int, int, bytes]] = {}
         self._save_task: asyncio.Task[None] | None = None
 
     def _log(self, msg: str) -> None:
@@ -299,6 +304,24 @@ class SlateServer:
                     await self.broadcast(self.board.page_new())
                     if not shadow:
                         await self._sync_page_to_device()
+                elif msg_type == MSG_PAGE_GOTO:
+                    raw = await reader.readexactly(2)
+                    (target_idx,) = struct.unpack("<H", raw)
+                    await self.broadcast(self.board.switch_page(int(target_idx)))
+                    if not shadow:
+                        await self._sync_page_to_device()
+                elif msg_type == MSG_PAGE_DELETE:
+                    raw = await reader.readexactly(2)
+                    (target_idx,) = struct.unpack("<H", raw)
+                    idx_arg = None if target_idx == 0xFFFF else int(target_idx)
+                    await self.broadcast(self.board.delete_page(idx_arg))
+                    if not shadow:
+                        await self._sync_page_to_device()
+                elif msg_type == MSG_REQ_OVERVIEW:
+                    raw = await reader.readexactly(4)
+                    offset, limit = struct.unpack("<HH", raw)
+                    if not shadow:
+                        await self._sync_overview_to_device(int(offset), int(limit))
                 elif msg_type == MSG_CTRL_PING:
                     pass
                 else:
@@ -796,6 +819,102 @@ class SlateServer:
         )
         await self._send_to_device(frame)
         await self._sync_backdrop_to_device()
+
+    async def _sync_overview_to_device(self, offset: int, limit: int) -> None:
+        if self._active_device_writer is None or self.board.device.get("shadow"):
+            return
+        total = len(self.board.pages)
+        cap = max(1, min(16, int(limit or 9)))
+        start = max(0, int(offset))
+        if start >= total:
+            start = max(0, ((total - 1) // cap) * cap)
+        end = min(total, start + cap)
+
+        want_color = bool(self.board.device.get("color", False))
+        cw = int(self.board.device.get("width", 1860))
+        ch = int(self.board.device.get("height", 2480))
+        prefix = "/api/assets/"
+        loop = asyncio.get_running_loop()
+
+        cards: list[dict[str, Any]] = []
+        for idx in range(start, end):
+            p = self.board.pages[idx]
+            has_backdrop = isinstance(p.backdrop, str) and p.backdrop.startswith(prefix)
+            layer_specs = tuple(
+                (
+                    str(ly.get("src") or ""),
+                    str(ly.get("kind") or "image"),
+                    int(ly.get("color", 0)),
+                    round(float(ly.get("x", 0.0)), 4),
+                    round(float(ly.get("y", 0.0)), 4),
+                    round(float(ly.get("w", 0.0)), 4),
+                    round(float(ly.get("h", 0.0)), 4),
+                )
+                for ly in (p.layers or [])
+                if isinstance(ly.get("src"), str) and str(ly.get("src")).startswith(prefix)
+            )
+            flags = 0
+            if has_backdrop or layer_specs:
+                flags |= 0x01
+            if self.board.pinned_page_index == idx:
+                flags |= 0x02
+
+            thumb: tuple[int, int, int, bytes] | None = None
+            if (has_backdrop or layer_specs) and self.store is not None:
+                sig = (
+                    p.backdrop if has_backdrop else None,
+                    layer_specs,
+                    want_color,
+                    cw if layer_specs else 0,
+                    ch if layer_specs else 0,
+                )
+                thumb = self._thumb_cache.get(sig)
+                if thumb is None:
+                    b_bytes: bytes | None = None
+                    if has_backdrop and p.backdrop:
+                        res = self.store.read_asset(p.backdrop[len(prefix) :])
+                        if res is not None:
+                            b_bytes = res[0]
+                    l_payloads: list[tuple[bytes, str, int, float, float, float, float]] = []
+                    for lsrc, lkind, lcol, lx, ly, lw, lh in layer_specs:
+                        lres = self.store.read_asset(lsrc[len(prefix) :])
+                        if lres is not None:
+                            l_payloads.append((lres[0], lkind, lcol, lx, ly, lw, lh))
+                    if b_bytes is not None or l_payloads:
+                        encoded = await loop.run_in_executor(
+                            None,
+                            encode_page_composite_for_kindle,
+                            b_bytes,
+                            l_payloads,
+                            cw,
+                            ch,
+                            want_color,
+                            240,
+                            300,
+                        )
+                        if encoded is not None:
+                            thumb = encoded
+                            if len(self._thumb_cache) >= 48:
+                                self._thumb_cache.pop(next(iter(self._thumb_cache)))
+                            self._thumb_cache[sig] = thumb
+
+            cards.append(
+                {
+                    "index": idx,
+                    "flags": flags,
+                    "label": p.bookmark or "",
+                    "strokes": p.strokes,
+                    "thumb": thumb,
+                }
+            )
+
+        frame = pack_sync_overview_frame(
+            total_pages=total,
+            current_index=self.board.current_index,
+            offset=start,
+            cards=cards,
+        )
+        await self._send_to_device(frame)
 
     async def _handle_ws_command(self, raw: str) -> None:
         try:

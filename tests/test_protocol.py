@@ -459,6 +459,75 @@ class LiveServerTests(unittest.IsolatedAsyncioTestCase):
             ws_w.close()
             await ws_w.wait_closed()
 
+    async def test_kindle_page_overview_goto_and_delete(self) -> None:
+        # Prepare 3 pages: Page 0 (bookmarked + 1 stroke), Page 1 (empty), Page 2 (1 stroke)
+        self.server.board.handle_pen(ss.MSG_PEN_DOWN, 0.1, 0.1, 0.7, 0, 1)
+        self.server.board.handle_pen(ss.MSG_PEN_UP, 0.4, 0.4, 0.0, 0, 2)
+        self.server.board.set_page_bookmark(0, "Theorem 1")
+        self.server.board.page_new()
+        self.server.board.page_new()
+        self.server.board.handle_pen(ss.MSG_PEN_DOWN, 0.5, 0.2, 0.8, 0, 3)
+        self.server.board.handle_pen(ss.MSG_PEN_UP, 0.8, 0.8, 0.0, 0, 4)
+
+        async def read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
+            head = await asyncio.wait_for(reader.readexactly(5), timeout=2.0)
+            mtype, plen = struct.unpack("<BI", head)
+            payload = await asyncio.wait_for(reader.readexactly(plen), timeout=2.0)
+            return mtype, payload
+
+        dev_r, dev_w = await asyncio.open_connection("127.0.0.1", self.server.tcp_port)
+        try:
+            dev_w.write(pack_hello(1986, 2544, 4095, "Kindle Scribe", shadow=False, color=True))
+            await dev_w.drain()
+
+            # Initial SYNC_PAGE for page 2/3
+            t0, p0 = await read_frame(dev_r)
+            self.assertEqual(t0, ss.MSG_SYNC_PAGE)
+            pidx, pcnt, *_ = struct.unpack("<HHBBBBH", p0[:10])
+            self.assertEqual((pidx, pcnt), (2, 3))
+
+            # 1. Request Page Overview (offset=0, limit=9)
+            dev_w.write(struct.pack("<BHH", ss.MSG_REQ_OVERVIEW, 0, 9))
+            await dev_w.drain()
+            t1, p1 = await read_frame(dev_r)
+            self.assertEqual(t1, ss.MSG_SYNC_OVERVIEW)
+            total, cur, off, card_cnt = struct.unpack("<HHHH", p1[:8])
+            self.assertEqual((total, cur, off, card_cnt), (3, 2, 0, 3))
+            # Verify first card has index=0, label="Theorem 1", 1 stroke
+            c_idx, c_flags, lbl_len, s_cnt = struct.unpack("<HBBH", p1[8:14])
+            self.assertEqual((c_idx, c_flags, s_cnt), (0, 0, 1))
+            self.assertEqual(p1[14 : 14 + lbl_len].decode("ascii"), "Theorem 1")
+
+            # 2. Jump directly to page 0 via MSG_PAGE_GOTO (0x26)
+            dev_w.write(struct.pack("<BH", ss.MSG_PAGE_GOTO, 0))
+            await dev_w.drain()
+            t2, p2 = await read_frame(dev_r)
+            self.assertEqual(t2, ss.MSG_SYNC_PAGE)
+            pidx2, pcnt2, _, _, _, _, scnt2 = struct.unpack("<HHBBBBH", p2[:10])
+            self.assertEqual((pidx2, pcnt2, scnt2), (0, 3, 1))
+            self.assertEqual(self.server.board.current_index, 0)
+
+            # 3. Delete page 1 by explicit index via MSG_PAGE_DELETE (0x27)
+            dev_w.write(struct.pack("<BH", ss.MSG_PAGE_DELETE, 1))
+            await dev_w.drain()
+            t3, p3 = await read_frame(dev_r)
+            self.assertEqual(t3, ss.MSG_SYNC_PAGE)
+            pidx3, pcnt3, *_ = struct.unpack("<HHBBBBH", p3[:10])
+            self.assertEqual((pidx3, pcnt3), (0, 2))
+            self.assertEqual(len(self.server.board.pages), 2)
+
+            # 4. Delete active page via 0xFFFF sentinel
+            dev_w.write(struct.pack("<BH", ss.MSG_PAGE_DELETE, 0xFFFF))
+            await dev_w.drain()
+            t4, p4 = await read_frame(dev_r)
+            self.assertEqual(t4, ss.MSG_SYNC_PAGE)
+            pidx4, pcnt4, _, _, _, _, scnt4 = struct.unpack("<HHBBBBH", p4[:10])
+            self.assertEqual((pidx4, pcnt4, scnt4), (0, 1, 1))
+            self.assertEqual(len(self.server.board.pages), 1)
+        finally:
+            dev_w.close()
+            await dev_w.wait_closed()
+
 
 if __name__ == "__main__":
     unittest.main()

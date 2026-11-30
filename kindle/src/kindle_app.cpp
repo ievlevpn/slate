@@ -188,6 +188,25 @@ struct LocalPage {
     std::vector<UndoEntry> redoStack;
 };
 
+struct OverviewStroke {
+    uint8_t tool = 0;
+    uint8_t color = 0;
+    std::vector<std::pair<uint8_t, uint8_t>> pts;
+};
+
+struct OverviewCard {
+    uint16_t pageIndex = 0;
+    uint8_t flags = 0;  // 0x01=backdrop/layers, 0x02=pinned
+    std::string label;
+    std::vector<OverviewStroke> strokes;
+    std::vector<uint8_t> thumbRgb;
+    int thumbW = 0;
+    int thumbH = 0;
+    Rect cardRect{};
+    Rect previewRect{};
+    Rect deleteRect{};
+};
+
 float distPtSegSq(float px, float py, float ax, float ay, float bx, float by) {
     float dx = bx - ax, dy = by - ay;
     float l2 = dx * dx + dy * dy;
@@ -231,6 +250,7 @@ enum class BtnAction {
     Redo,
     Clear,
     PagePrev,
+    PageOverview,
     PageNext,
     PageNew,
     MoreMenu,
@@ -241,6 +261,7 @@ enum class BtnAction {
     MenuHideBar,
     MenuToggleSnap,
     MenuFullRefresh,
+    MenuDeletePage,
 };
 
 struct ToolbarBtn {
@@ -495,8 +516,15 @@ public:
                     touchGestures_.setMapping(touchMap_);
                 }
                 moreOpen_ = false;
+                menuConfirmDelete_ = false;
                 clearSelection(false);
                 layoutToolbar();
+                if (overviewOpen_) {
+                    const size_t cap = overviewGridCap();
+                    overviewOffset_ = (overviewOffset_ / cap) * cap;
+                    overviewConfirmDeletePage_ = -1;
+                    requestOverviewWindow();
+                }
                 if (wet_) wet_->setCanvas(0, kToolbarH, disp_.width(), disp_.height() - kToolbarH);
                 client_->updateHello(makeHello());
                 client_->enqueue(wire::encodeSetCanvas(
@@ -556,10 +584,23 @@ public:
                         const TouchGesture g = touchGestures_.feed(buf[i].type, buf[i].code, buf[i].value, now);
                         if (g != TouchGesture::None && !penTouching_ && !moreOpen_) {
                             lastActivityMs = now;
-                            if (g == TouchGesture::TwoFingerSwipeLeft) doPageNext(true);
-                            else if (g == TouchGesture::TwoFingerSwipeRight) doPagePrev(true);
-                            else if (g == TouchGesture::TwoFingerTap) doUndo(true);
-                            else if (g == TouchGesture::ThreeFingerTap) doRedo(true);
+                            if (overviewOpen_) {
+                                const size_t cap = overviewGridCap();
+                                if (g == TouchGesture::TwoFingerSwipeLeft && overviewOffset_ + cap < overviewTotal_) {
+                                    overviewOffset_ += cap;
+                                    overviewConfirmDeletePage_ = -1;
+                                    requestOverviewWindow();
+                                } else if (g == TouchGesture::TwoFingerSwipeRight && overviewOffset_ > 0) {
+                                    overviewOffset_ = (overviewOffset_ > cap) ? (overviewOffset_ - cap) : 0;
+                                    overviewConfirmDeletePage_ = -1;
+                                    requestOverviewWindow();
+                                }
+                            } else {
+                                if (g == TouchGesture::TwoFingerSwipeLeft) doPageNext(true);
+                                else if (g == TouchGesture::TwoFingerSwipeRight) doPagePrev(true);
+                                else if (g == TouchGesture::TwoFingerTap) doUndo(true);
+                                else if (g == TouchGesture::ThreeFingerTap) doRedo(true);
+                            }
                         }
                     }
                 }
@@ -620,8 +661,10 @@ private:
 
     void syncWetInkTool() {
         if (!wet_) return;
-        // Pause hardware black wet-ink whenever using Highlighter, Eraser, Lasso, Laser, rubber end, or side button
-        const bool wantPen = (tool_ != 1 && tool_ != 2 && tool_ != 5 && tool_ != 6) && !penEraserNear_ && !penButtonNear_;
+        // Pause hardware black wet-ink whenever using Highlighter, Eraser, Lasso, Laser,
+        // rubber end, side button, or while a UI overlay (More menu / Page Overview) is open.
+        const bool wantPen = (tool_ != 1 && tool_ != 2 && tool_ != 5 && tool_ != 6) &&
+                             !penEraserNear_ && !penButtonNear_ && !moreOpen_ && !overviewOpen_;
         wet_->setMode(wantPen ? WetInk::Mode::Pen : WetInk::Mode::Paused);
         float t = width_ * 1.25f;
         if (tool_ == 3) t *= 1.55f;
@@ -804,8 +847,8 @@ private:
             rx -= 6;
             addRight(iconW, BtnAction::PageNew);
             addRight(iconW, BtnAction::PageNext);
-            pageCounterRect_ = {rx - pgW, by, pgW, bh};
-            rx -= (pgW + gap);
+            addRight(pgW, BtnAction::PageOverview);
+            pageCounterRect_ = buttons_.back().rect;
             addRight(iconW, BtnAction::PagePrev);
             rx -= 6;
             addRight(iconW, BtnAction::Clear);
@@ -824,8 +867,8 @@ private:
             moreBtnRect_ = buttons_.back().rect;
             x += 6;
             addLeft(iconW, BtnAction::PagePrev);
-            pageCounterRect_ = {x, by, pgW, bh};
-            x += pgW + gap;
+            addLeft(pgW, BtnAction::PageOverview);
+            pageCounterRect_ = buttons_.back().rect;
             addLeft(iconW, BtnAction::PageNext);
             addLeft(iconW, BtnAction::PageNew);
             x += 6;
@@ -846,13 +889,13 @@ private:
         }
 
         // Layout the `...` More popover menu right underneath `moreBtnRect_`
-        const int mw = 340;
+        const int mw = 356;
         const int rowH = 68;
         const int pad = 14;
         const int headH = 44;
         const int mx = std::clamp(moreBtnRect_.x + moreBtnRect_.w - mw, 16, W - mw - 16);
         const int my = kToolbarH + 10;
-        const int mh = pad + headH + 5 * (rowH + 10) + pad - 10;
+        const int mh = pad + headH + 6 * (rowH + 10) + pad - 10;
         moreMenuRect_ = {mx, my, mw, mh};
 
         int iy = my + pad + headH;
@@ -865,6 +908,7 @@ private:
         addMenu(BtnAction::MenuHideBar, "HIDE BAR");
         addMenu(BtnAction::MenuToggleSnap, "SNAP");
         addMenu(BtnAction::MenuFullRefresh, "FULL REFRESH");
+        addMenu(BtnAction::MenuDeletePage, "DELETE PAGE");
     }
 
     std::string statusSummaryText() const {
@@ -890,6 +934,7 @@ private:
 
         for (const auto& mb : menuButtons_) {
             bool active = false;
+            bool danger = false;
             std::string label = mb.label;
             if (mb.action == BtnAction::MenuRotate) {
                 active = landscape_;
@@ -900,11 +945,27 @@ private:
             } else if (mb.action == BtnAction::MenuToggleSnap) {
                 active = snapEnabled_;
                 label = snapEnabled_ ? "SNAP: ON" : "SNAP: OFF";
+            } else if (mb.action == BtnAction::MenuDeletePage) {
+                danger = true;
+                active = menuConfirmDelete_;
+                label = menuConfirmDelete_ ? "CONFIRM DELETE?" : "DELETE PAGE";
             }
-            const RGB bg = active ? RGB{24, 24, 28} : RGB{242, 242, 245};
-            const RGB fg = active ? RGB{255, 255, 255} : RGB{22, 22, 26};
+            RGB bg = active ? RGB{24, 24, 28} : RGB{242, 242, 245};
+            RGB fg = active ? RGB{255, 255, 255} : RGB{22, 22, 26};
+            RGB border = RGB{160, 160, 166};
+            if (danger && disp_.hasColorPanel()) {
+                if (active) {
+                    bg = {196, 32, 52};
+                    fg = {255, 255, 255};
+                    border = {160, 20, 38};
+                } else {
+                    bg = {252, 240, 242};
+                    fg = {184, 28, 46};
+                    border = {216, 130, 140};
+                }
+            }
             gfx_.fillRoundRect(mb.rect, 12, bg);
-            gfx_.strokeRoundRect(mb.rect, 12, {160, 160, 166}, 2);
+            gfx_.strokeRoundRect(mb.rect, 12, border, 2);
             const int lw = gfx_.measureText(label, 2);
             gfx_.drawText(mb.rect.x + (mb.rect.w - lw) / 2,
                           mb.rect.y + (mb.rect.h - 14) / 2, label, 2, fg);
@@ -965,6 +1026,7 @@ private:
             else if (b.action == BtnAction::ToolPencil) active = (tool_ == 4);
             else if (b.action == BtnAction::ToolLasso) active = (tool_ == 5);
             else if (b.action == BtnAction::ToolLaser) active = (tool_ == 6);
+            else if (b.action == BtnAction::PageOverview) active = overviewOpen_;
             else if (b.action == BtnAction::MoreMenu) active = moreOpen_;
             else if (b.action >= BtnAction::Color0 && b.action <= BtnAction::Color4) {
                 swatchIdx = static_cast<int>(b.action) - static_cast<int>(BtnAction::Color0);
@@ -1004,6 +1066,18 @@ private:
                 gfx_.fillCircle(cx, cy, r, fg);
                 continue;
             }
+            if (b.action == BtnAction::PageOverview) {
+                // Tappable page counter ("1/2", scales smoothly for >= 100 pages)
+                char pbuf[24];
+                std::snprintf(pbuf, sizeof(pbuf), "%zu/%zu", pageIndex_ + 1, pages_.size());
+                const std::string ptxt = pbuf;
+                const int scale = (gfx_.measureText(ptxt, 3) <= b.rect.w - 10) ? 3 : 2;
+                const int tw = gfx_.measureText(ptxt, scale);
+                const int tx = b.rect.x + (b.rect.w - tw) / 2;
+                const int ty = b.rect.y + (b.rect.h - 7 * scale) / 2;
+                gfx_.drawText(tx, ty, ptxt, scale, fg);
+                continue;
+            }
 
             IconKind icon = IconKind::Pen;
             switch (b.action) {
@@ -1032,16 +1106,6 @@ private:
             }
             gfx_.drawIcon(b.rect, icon, fg, bg);
         }
-
-        // Page counter ("1/2", scales smoothly for >= 100 pages)
-        char pbuf[24];
-        std::snprintf(pbuf, sizeof(pbuf), "%zu/%zu", pageIndex_ + 1, pages_.size());
-        const std::string ptxt = pbuf;
-        const int scale = (gfx_.measureText(ptxt, 3) <= pageCounterRect_.w - 4) ? 3 : 2;
-        const int tw = gfx_.measureText(ptxt, scale);
-        const int tx = pageCounterRect_.x + (pageCounterRect_.w - tw) / 2;
-        const int ty = pageCounterRect_.y + (pageCounterRect_.h - 7 * scale) / 2;
-        gfx_.drawText(tx, ty, ptxt, scale, {22, 22, 24});
     }
 
     void redrawToolbar(RefreshMode mode) {
@@ -1057,8 +1121,12 @@ private:
         pendingInkDirty_ = {};
         pendingHiDirty_ = {};
         pendingColorSettle_ = {};
-        drawTemplateOnCanvas();
-        drawAllStrokesLayered();
+        if (overviewOpen_) {
+            drawOverview();
+        } else {
+            drawTemplateOnCanvas();
+            drawAllStrokesLayered();
+        }
         if (moreOpen_) drawMoreMenu();
         disp_.present(gfx_, {0, kToolbarH, disp_.width(), disp_.height() - kToolbarH}, mode);
     }
@@ -1079,8 +1147,12 @@ private:
         pendingHiDirty_ = {};
         pendingColorSettle_ = {};
         drawToolbar();
-        drawTemplateOnCanvas();
-        drawAllStrokesLayered();
+        if (overviewOpen_) {
+            drawOverview();
+        } else {
+            drawTemplateOnCanvas();
+            drawAllStrokesLayered();
+        }
         if (moreOpen_) drawMoreMenu();
         disp_.present(gfx_, {0, 0, disp_.width(), disp_.height()}, mode);
     }
@@ -1276,6 +1348,503 @@ private:
         redrawAll(RefreshMode::Quality);
     }
 
+    void doPageGoto(uint16_t targetIdx) {
+        clearSelection(false);
+        if (client_ && client_->connected()) {
+            if (targetIdx == pageIndex_) {
+                redrawAll(RefreshMode::Quality);
+                return;
+            }
+            client_->enqueue(wire::encodePageGoto(targetIdx));
+            return;
+        }
+        if (!pages_.empty()) {
+            pageIndex_ = std::min<size_t>(targetIdx, pages_.size() - 1);
+        }
+        redrawAll(RefreshMode::Quality);
+    }
+
+    void doPageDelete(uint16_t targetIdx) {
+        clearSelection(false);
+        if (client_ && client_->connected()) {
+            client_->enqueue(wire::encodePageDelete(targetIdx));
+            if (overviewOpen_) {
+                const size_t cap = overviewGridCap();
+                client_->enqueue(wire::encodeReqOverview(
+                    static_cast<uint16_t>(overviewOffset_), static_cast<uint16_t>(cap)));
+            }
+            return;
+        }
+        if (pages_.size() <= 1) {
+            pages_[0].strokes.clear();
+            pages_[0].undoStack.clear();
+            pages_[0].redoStack.clear();
+            pageIndex_ = 0;
+        } else {
+            const size_t idx = (targetIdx == 0xFFFF)
+                                   ? pageIndex_
+                                   : std::min<size_t>(targetIdx, pages_.size() - 1);
+            pages_.erase(pages_.begin() + static_cast<std::ptrdiff_t>(idx));
+            if (pageIndex_ >= pages_.size()) pageIndex_ = pages_.size() - 1;
+            else if (idx < pageIndex_) --pageIndex_;
+        }
+        if (overviewOpen_) {
+            buildLocalOverview();
+            redrawAll(RefreshMode::Quality);
+        } else {
+            redrawAll(RefreshMode::Quality);
+        }
+    }
+
+    size_t overviewGridCap() const {
+        return landscape_ ? 8u : 9u;
+    }
+
+    void openOverview() {
+        moreOpen_ = false;
+        menuConfirmDelete_ = false;
+        clearSelection(false);
+        overviewOpen_ = true;
+        overviewConfirmDeletePage_ = -1;
+        const size_t cap = overviewGridCap();
+        overviewOffset_ = (pageIndex_ / cap) * cap;
+        syncWetInkTool();
+        if (client_ && client_->connected()) {
+            redrawToolbar(RefreshMode::FastUi);
+            requestOverviewWindow();
+        } else {
+            buildLocalOverview();
+            redrawAll(RefreshMode::Quality);
+        }
+    }
+
+    void closeOverview(bool redraw) {
+        if (!overviewOpen_) return;
+        overviewOpen_ = false;
+        overviewConfirmDeletePage_ = -1;
+        std::vector<OverviewCard>().swap(overviewCards_);
+        syncWetInkTool();
+        if (redraw) redrawAll(RefreshMode::Quality);
+    }
+
+    void requestOverviewWindow() {
+        const size_t cap = overviewGridCap();
+        if (client_ && client_->connected()) {
+            client_->enqueue(wire::encodeReqOverview(
+                static_cast<uint16_t>(overviewOffset_), static_cast<uint16_t>(cap)));
+        } else {
+            buildLocalOverview();
+            redrawAll(RefreshMode::Quality);
+        }
+    }
+
+    void buildLocalOverview() {
+        overviewTotal_ = std::max<size_t>(1, pages_.size());
+        const size_t cap = overviewGridCap();
+        if (overviewOffset_ >= overviewTotal_) {
+            overviewOffset_ = ((overviewTotal_ - 1) / cap) * cap;
+        }
+        const size_t end = std::min(overviewTotal_, overviewOffset_ + cap);
+        overviewCards_.clear();
+        overviewCards_.reserve(end - overviewOffset_);
+        for (size_t i = overviewOffset_; i < end; ++i) {
+            OverviewCard c{};
+            c.pageIndex = static_cast<uint16_t>(i);
+            const auto& lp = pages_[i];
+            const size_t maxS = std::min<size_t>(lp.strokes.size(), 200);
+            c.strokes.reserve(maxS);
+            for (size_t s = 0; s < maxS; ++s) {
+                OverviewStroke os{};
+                os.tool = lp.strokes[s].tool;
+                os.color = lp.strokes[s].color;
+                const auto& pts = lp.strokes[s].pts;
+                const size_t step = pts.size() > 40 ? std::max<size_t>(1, pts.size() / 40) : 1;
+                for (size_t k = 0; k < pts.size(); k += step) {
+                    const uint8_t ux = static_cast<uint8_t>(std::clamp(pts[k].nx, 0.0f, 1.0f) * 255.0f + 0.5f);
+                    const uint8_t uy = static_cast<uint8_t>(std::clamp(pts[k].ny, 0.0f, 1.0f) * 255.0f + 0.5f);
+                    os.pts.emplace_back(ux, uy);
+                }
+                if (!os.pts.empty()) c.strokes.push_back(std::move(os));
+            }
+            overviewCards_.push_back(std::move(c));
+        }
+        layoutOverviewCards();
+    }
+
+    void layoutOverviewCards() {
+        const int W = disp_.width();
+        const int H = disp_.height();
+        const int cols = landscape_ ? 4 : 3;
+        const int rows = landscape_ ? 2 : 3;
+        const int headerH = 88;
+        const bool needPager = overviewTotal_ > overviewGridCap();
+        const int pagerH = needPager ? 92 : 24;
+        const int padX = 36;
+        const int gapX = 28;
+        const int gapY = 26;
+
+        // Header action buttons
+        const int btnH = 56;
+        const int btnY = kToolbarH + (headerH - btnH) / 2;
+        overviewCloseBtn_ = {W - padX - 156, btnY, 156, btnH};
+        overviewNewBtn_ = {overviewCloseBtn_.x - 18 - 172, btnY, 172, btnH};
+
+        // Pager buttons
+        if (needPager) {
+            const int py = H - pagerH + (pagerH - btnH) / 2;
+            overviewPrevBtn_ = {W / 2 - 280, py, 176, btnH};
+            overviewNextBtn_ = {W / 2 + 104, py, 176, btnH};
+        } else {
+            overviewPrevBtn_ = {};
+            overviewNextBtn_ = {};
+        }
+
+        const int gridY = kToolbarH + headerH + 6;
+        const int availW = W - 2 * padX - (cols - 1) * gapX;
+        const int availH = H - gridY - pagerH - (rows - 1) * gapY;
+        const int cardW = std::max(140, availW / cols);
+        const int cardH = std::max(160, availH / rows);
+        const int footerH = 56;
+
+        for (size_t i = 0; i < overviewCards_.size(); ++i) {
+            const int col = static_cast<int>(i) % cols;
+            const int row = static_cast<int>(i) / cols;
+            const int cx = padX + col * (cardW + gapX);
+            const int cy = gridY + row * (cardH + gapY);
+            auto& c = overviewCards_[i];
+            c.cardRect = {cx, cy, cardW, cardH};
+            c.previewRect = {cx + 10, cy + 10, cardW - 20, cardH - footerH - 14};
+            const bool canDelete = (overviewTotal_ > 1) || !c.strokes.empty() || ((c.flags & 0x01) != 0);
+            if (canDelete) {
+                const bool armed = (overviewConfirmDeletePage_ == static_cast<int>(c.pageIndex));
+                const int delW = armed ? 104 : 50;
+                const int delH = 42;
+                c.deleteRect = {cx + cardW - delW - 10, cy + cardH - footerH + (footerH - delH) / 2, delW, delH};
+            } else {
+                c.deleteRect = {};
+            }
+        }
+    }
+
+    void drawOverview() {
+        const int W = disp_.width();
+        const int H = disp_.height();
+        layoutOverviewCards();
+
+        // Soft e-ink gray background so white page cards stand out crisply
+        gfx_.fillRect({0, kToolbarH, W, H - kToolbarH}, {235, 236, 240});
+
+        // Header title
+        const size_t shownStart = overviewCards_.empty() ? 0 : (overviewOffset_ + 1);
+        const size_t shownEnd = overviewOffset_ + overviewCards_.size();
+        char hbuf[64];
+        if (overviewTotal_ > overviewGridCap() && !overviewCards_.empty()) {
+            std::snprintf(hbuf, sizeof(hbuf), "PAGES %zu-%zu OF %zu", shownStart, shownEnd, overviewTotal_);
+        } else {
+            std::snprintf(hbuf, sizeof(hbuf), "PAGES (%zu)", overviewTotal_);
+        }
+        gfx_.drawText(36, kToolbarH + 34, hbuf, 3, {24, 24, 28});
+
+        // Header buttons: [+ NEW] and [CLOSE]
+        gfx_.fillRoundRect(overviewNewBtn_, 12, {255, 255, 255});
+        gfx_.strokeRoundRect(overviewNewBtn_, 12, {130, 132, 138}, 2);
+        {
+            const std::string lbl = "+ NEW";
+            const int tw = gfx_.measureText(lbl, 2);
+            gfx_.drawText(overviewNewBtn_.x + (overviewNewBtn_.w - tw) / 2,
+                          overviewNewBtn_.y + (overviewNewBtn_.h - 14) / 2, lbl, 2, {22, 22, 26});
+        }
+        gfx_.fillRoundRect(overviewCloseBtn_, 12, {24, 24, 28});
+        gfx_.strokeRoundRect(overviewCloseBtn_, 12, {24, 24, 28}, 2);
+        {
+            const std::string lbl = "CLOSE";
+            const int tw = gfx_.measureText(lbl, 2);
+            gfx_.drawText(overviewCloseBtn_.x + (overviewCloseBtn_.w - tw) / 2,
+                          overviewCloseBtn_.y + (overviewCloseBtn_.h - 14) / 2, lbl, 2, {255, 255, 255});
+        }
+
+        const RGB accentCol = disp_.hasColorPanel() ? RGB{25, 88, 210} : RGB{20, 20, 24};
+        const RGB dangerFill = disp_.hasColorPanel() ? RGB{196, 32, 52} : RGB{22, 22, 26};
+        const RGB dangerSoftBg = disp_.hasColorPanel() ? RGB{252, 238, 240} : RGB{240, 240, 244};
+        const RGB dangerFg = disp_.hasColorPanel() ? RGB{186, 28, 46} : RGB{36, 36, 40};
+
+        // Draw each thumbnail card
+        for (const auto& c : overviewCards_) {
+            const bool isCurrent = (c.pageIndex == pageIndex_);
+            gfx_.fillRoundRect(c.cardRect, 16, {255, 255, 255});
+            gfx_.strokeRoundRect(c.cardRect, 16,
+                                 isCurrent ? accentCol : RGB{178, 180, 186},
+                                 isCurrent ? 5 : 2);
+
+            const Rect& pr = c.previewRect;
+            // 1. Optional slide / LaTeX composite thumbnail
+            if (!c.thumbRgb.empty() && c.thumbW > 0 && c.thumbH > 0) {
+                gfx_.blitRgbFit(pr, c.thumbRgb.data(), c.thumbW, c.thumbH);
+            }
+
+            // 2. Vector strokes preview (highlighters first, then ink)
+            auto drawCardStroke = [&](const OverviewStroke& s) {
+                if (s.pts.empty()) return;
+                const float sx = static_cast<float>(std::max(1, pr.w - 4)) / 255.0f;
+                const float sy = static_cast<float>(std::max(1, pr.h - 4)) / 255.0f;
+                const float rad = (s.tool == 1) ? 5.5f : (s.tool == 3 ? 2.6f : 1.7f);
+                const RGB inkCol = disp_.hasColorPanel() ? kEinkColors[s.color % 5] : RGB{0, 0, 0};
+                if (s.pts.size() == 1) {
+                    const int x = pr.x + 2 + static_cast<int>(s.pts[0].first * sx + 0.5f);
+                    const int y = pr.y + 2 + static_cast<int>(s.pts[0].second * sy + 0.5f);
+                    if (s.tool == 1) gfx_.drawSegmentDarken(x, y, x, y, rad, highlighterTint(s.color));
+                    else gfx_.drawSegment(x, y, x, y, rad, inkCol);
+                    return;
+                }
+                for (size_t k = 1; k < s.pts.size(); ++k) {
+                    const int x0 = pr.x + 2 + static_cast<int>(s.pts[k - 1].first * sx + 0.5f);
+                    const int y0 = pr.y + 2 + static_cast<int>(s.pts[k - 1].second * sy + 0.5f);
+                    const int x1 = pr.x + 2 + static_cast<int>(s.pts[k].first * sx + 0.5f);
+                    const int y1 = pr.y + 2 + static_cast<int>(s.pts[k].second * sy + 0.5f);
+                    if (s.tool == 1) gfx_.drawSegmentDarken(x0, y0, x1, y1, rad, highlighterTint(s.color));
+                    else gfx_.drawSegment(x0, y0, x1, y1, rad, inkCol);
+                }
+            };
+            for (const auto& s : c.strokes) {
+                if (s.tool == 1) drawCardStroke(s);
+            }
+            for (const auto& s : c.strokes) {
+                if (s.tool != 1) drawCardStroke(s);
+            }
+
+            if (c.strokes.empty() && c.thumbRgb.empty()) {
+                const std::string blank = "BLANK";
+                const int bw = gfx_.measureText(blank, 2);
+                gfx_.drawText(pr.x + (pr.w - bw) / 2, pr.y + (pr.h - 14) / 2, blank, 2, {182, 184, 190});
+            }
+
+            // Footer divider
+            const int footY = c.cardRect.y + c.cardRect.h - 56;
+            gfx_.fillRect({c.cardRect.x + 8, footY, c.cardRect.w - 16, 2}, {224, 226, 232});
+
+            // Page number badge
+            char nbuf[16];
+            std::snprintf(nbuf, sizeof(nbuf), "%u", static_cast<unsigned>(c.pageIndex + 1));
+            const std::string ntxt = nbuf;
+            const int ntw = gfx_.measureText(ntxt, 2);
+            const int badgeW = std::max(44, ntw + 20);
+            Rect badgeR{c.cardRect.x + 12, footY + 9, badgeW, 38};
+            gfx_.fillRoundRect(badgeR, 10, isCurrent ? accentCol : RGB{238, 239, 243});
+            gfx_.drawText(badgeR.x + (badgeR.w - ntw) / 2, badgeR.y + (badgeR.h - 14) / 2,
+                          ntxt, 2, isCurrent ? RGB{255, 255, 255} : RGB{28, 28, 32});
+
+            // Optional bookmark / slide / pin tag
+            std::string tag = c.label;
+            if (tag.empty()) {
+                if ((c.flags & 0x02) != 0) tag = "PINNED";
+                else if ((c.flags & 0x01) != 0) tag = "SLIDE";
+            }
+            if (!tag.empty()) {
+                const int tagX = badgeR.x + badgeR.w + 10;
+                const int rightEdge = c.deleteRect.empty() ? (c.cardRect.x + c.cardRect.w - 12)
+                                                           : (c.deleteRect.x - 8);
+                const int maxTagW = rightEdge - tagX;
+                if (maxTagW >= 24) {
+                    std::string fit = tag;
+                    while (!fit.empty() && gfx_.measureText(fit, 2) > maxTagW) fit.pop_back();
+                    if (!fit.empty()) {
+                        gfx_.drawText(tagX, footY + 21, fit, 2, {92, 94, 102});
+                    }
+                }
+            }
+
+            // Per-card Delete button ([X] or armed [DEL?])
+            if (!c.deleteRect.empty()) {
+                const bool armed = (overviewConfirmDeletePage_ == static_cast<int>(c.pageIndex));
+                if (armed) {
+                    gfx_.fillRoundRect(c.deleteRect, 10, dangerFill);
+                    const std::string dlbl = "DEL?";
+                    const int dw = gfx_.measureText(dlbl, 2);
+                    gfx_.drawText(c.deleteRect.x + (c.deleteRect.w - dw) / 2,
+                                  c.deleteRect.y + (c.deleteRect.h - 14) / 2,
+                                  dlbl, 2, {255, 255, 255});
+                } else {
+                    gfx_.fillRoundRect(c.deleteRect, 10, dangerSoftBg);
+                    gfx_.strokeRoundRect(c.deleteRect, 10,
+                                         disp_.hasColorPanel() ? RGB{220, 145, 152} : RGB{175, 175, 180}, 2);
+                    gfx_.drawIcon(c.deleteRect, IconKind::Close, dangerFg, dangerSoftBg);
+                }
+            }
+        }
+
+        // Bottom pager bar if there are more pages than fit on one grid screen
+        if (!overviewPrevBtn_.empty()) {
+            const size_t cap = overviewGridCap();
+            const bool hasPrev = overviewOffset_ > 0;
+            const bool hasNext = (overviewOffset_ + cap) < overviewTotal_;
+            const size_t curGrid = overviewOffset_ / cap + 1;
+            const size_t totalGrids = (overviewTotal_ + cap - 1) / cap;
+
+            auto drawPagerBtn = [&](const Rect& r, const char* lbl, bool enabled) {
+                const RGB bg = enabled ? RGB{255, 255, 255} : RGB{226, 227, 232};
+                const RGB fg = enabled ? RGB{24, 24, 28} : RGB{148, 150, 156};
+                gfx_.fillRoundRect(r, 12, bg);
+                gfx_.strokeRoundRect(r, 12, enabled ? RGB{132, 134, 140} : RGB{198, 200, 206}, 2);
+                const int tw = gfx_.measureText(lbl, 2);
+                gfx_.drawText(r.x + (r.w - tw) / 2, r.y + (r.h - 14) / 2, lbl, 2, fg);
+            };
+            drawPagerBtn(overviewPrevBtn_, "< PREV", hasPrev);
+            drawPagerBtn(overviewNextBtn_, "NEXT >", hasNext);
+
+            char gbuf[32];
+            std::snprintf(gbuf, sizeof(gbuf), "%zu / %zu", curGrid, totalGrids);
+            const std::string gtxt = gbuf;
+            const int gw = gfx_.measureText(gtxt, 2);
+            gfx_.drawText(W / 2 - gw / 2, overviewPrevBtn_.y + (overviewPrevBtn_.h - 14) / 2,
+                          gtxt, 2, {58, 60, 68});
+        }
+    }
+
+    void handleOverviewTap(int x, int y) {
+        if (overviewCloseBtn_.contains(x, y)) {
+            closeOverview(true);
+            return;
+        }
+        if (overviewNewBtn_.contains(x, y)) {
+            closeOverview(false);
+            doPageNew(true);
+            return;
+        }
+        const size_t cap = overviewGridCap();
+        if (!overviewPrevBtn_.empty() && overviewPrevBtn_.contains(x, y)) {
+            if (overviewOffset_ > 0) {
+                overviewOffset_ = (overviewOffset_ > cap) ? (overviewOffset_ - cap) : 0;
+                overviewConfirmDeletePage_ = -1;
+                requestOverviewWindow();
+            }
+            return;
+        }
+        if (!overviewNextBtn_.empty() && overviewNextBtn_.contains(x, y)) {
+            if (overviewOffset_ + cap < overviewTotal_) {
+                overviewOffset_ += cap;
+                overviewConfirmDeletePage_ = -1;
+                requestOverviewWindow();
+            }
+            return;
+        }
+        for (const auto& c : overviewCards_) {
+            if (!c.deleteRect.empty() && c.deleteRect.contains(x, y)) {
+                const bool isEmpty = c.strokes.empty() && ((c.flags & 0x01) == 0);
+                if (isEmpty || overviewConfirmDeletePage_ == static_cast<int>(c.pageIndex)) {
+                    overviewConfirmDeletePage_ = -1;
+                    doPageDelete(c.pageIndex);
+                } else {
+                    overviewConfirmDeletePage_ = static_cast<int>(c.pageIndex);
+                    redrawCanvas(RefreshMode::FastUi);
+                }
+                return;
+            }
+            if (c.cardRect.contains(x, y)) {
+                const uint16_t target = c.pageIndex;
+                closeOverview(false);
+                doPageGoto(target);
+                return;
+            }
+        }
+        // Tapping blank space disarms any pending delete confirmation
+        if (overviewConfirmDeletePage_ >= 0) {
+            overviewConfirmDeletePage_ = -1;
+            redrawCanvas(RefreshMode::FastUi);
+        }
+    }
+
+    void applySyncOverview(const std::vector<uint8_t>& buf) {
+        if (!overviewOpen_ || buf.size() < 8) return;
+        auto readU16 = [&](size_t pos) -> uint16_t {
+            return static_cast<uint16_t>(buf[pos]) | (static_cast<uint16_t>(buf[pos + 1]) << 8);
+        };
+        auto readU32 = [&](size_t pos) -> uint32_t {
+            return static_cast<uint32_t>(buf[pos]) |
+                   (static_cast<uint32_t>(buf[pos + 1]) << 8) |
+                   (static_cast<uint32_t>(buf[pos + 2]) << 16) |
+                   (static_cast<uint32_t>(buf[pos + 3]) << 24);
+        };
+        const uint16_t totalPages = std::max<uint16_t>(1, readU16(0));
+        const uint16_t curIdx = readU16(2);
+        const uint16_t offset = readU16(4);
+        const uint16_t cardCount = readU16(6);
+
+        std::vector<OverviewCard> parsed;
+        parsed.reserve(std::min<uint16_t>(cardCount, 16));
+        size_t off = 8;
+        for (uint16_t ci = 0; ci < cardCount; ++ci) {
+            if (off + 6 > buf.size()) break;
+            OverviewCard c{};
+            c.pageIndex = readU16(off);
+            c.flags = buf[off + 2];
+            const uint8_t labelLen = buf[off + 3];
+            const uint16_t strokeCnt = readU16(off + 4);
+            off += 6;
+            if (off + labelLen > buf.size()) break;
+            if (labelLen > 0) {
+                c.label.assign(reinterpret_cast<const char*>(buf.data() + off), labelLen);
+                off += labelLen;
+            }
+            c.strokes.reserve(std::min<uint16_t>(strokeCnt, 200));
+            for (uint16_t si = 0; si < strokeCnt; ++si) {
+                if (off + 4 > buf.size()) break;
+                OverviewStroke os{};
+                os.tool = buf[off];
+                os.color = std::min<uint8_t>(4, buf[off + 1]);
+                const uint16_t ptCnt = readU16(off + 2);
+                off += 4;
+                if (off + static_cast<size_t>(ptCnt) * 2 > buf.size()) {
+                    off = buf.size();
+                    break;
+                }
+                os.pts.reserve(ptCnt);
+                for (uint16_t pi = 0; pi < ptCnt; ++pi) {
+                    os.pts.emplace_back(buf[off], buf[off + 1]);
+                    off += 2;
+                }
+                if (!os.pts.empty()) c.strokes.push_back(std::move(os));
+            }
+            if (off + 9 > buf.size()) break;
+            const uint16_t tw = readU16(off);
+            const uint16_t th = readU16(off + 2);
+            const uint8_t tch = buf[off + 4];
+            const uint32_t tzlen = readU32(off + 5);
+            off += 9;
+            if (off + tzlen > buf.size()) break;
+            if (tzlen > 0 && tw > 0 && th > 0 && tw <= 512 && th <= 512 && (tch == 1 || tch == 3)) {
+                const size_t rawLen = static_cast<size_t>(tw) * th * tch;
+                std::vector<uint8_t> raw(rawLen);
+                uLongf destLen = static_cast<uLongf>(rawLen);
+                if (::uncompress(raw.data(), &destLen, buf.data() + off, static_cast<uLong>(tzlen)) == Z_OK &&
+                    destLen == rawLen) {
+                    if (tch == 3) {
+                        c.thumbRgb = std::move(raw);
+                    } else {
+                        c.thumbRgb.resize(static_cast<size_t>(tw) * th * 3);
+                        for (size_t k = 0; k < static_cast<size_t>(tw) * th; ++k) {
+                            const uint8_t g = raw[k];
+                            c.thumbRgb[k * 3 + 0] = g;
+                            c.thumbRgb[k * 3 + 1] = g;
+                            c.thumbRgb[k * 3 + 2] = g;
+                        }
+                    }
+                    c.thumbW = tw;
+                    c.thumbH = th;
+                }
+            }
+            off += tzlen;
+            parsed.push_back(std::move(c));
+        }
+
+        const size_t safeTotal = std::max<size_t>(1, std::min<size_t>(totalPages, 2000));
+        pages_.resize(safeTotal);
+        pageIndex_ = std::min<size_t>(curIdx, safeTotal - 1);
+        overviewTotal_ = safeTotal;
+        overviewOffset_ = offset;
+        overviewCards_ = std::move(parsed);
+        redrawAll(RefreshMode::Quality);
+    }
+
     bool handleUiTap(int x, int y, int64_t nowMs) {
         // Debounce rapid duplicate taps (e.g., bouncy finger contact or overlapping evdev/X11)
         if (nowMs - lastUiTapMs_ < 180) return true;
@@ -1285,7 +1854,23 @@ private:
             if (moreMenuRect_.contains(x, y)) {
                 for (const auto& mb : menuButtons_) {
                     if (!mb.rect.contains(x, y)) continue;
+                    if (mb.action == BtnAction::MenuDeletePage) {
+                        const bool isEmpty = page().strokes.empty() && backdropRgb_.empty();
+                        if (isEmpty || menuConfirmDelete_) {
+                            moreOpen_ = false;
+                            menuConfirmDelete_ = false;
+                            syncWetInkTool();
+                            doPageDelete(0xFFFF);
+                        } else {
+                            menuConfirmDelete_ = true;
+                            drawMoreMenu();
+                            disp_.present(gfx_, moreMenuRect_, RefreshMode::FastUi);
+                        }
+                        return true;
+                    }
                     moreOpen_ = false;
+                    menuConfirmDelete_ = false;
+                    syncWetInkTool();
                     switch (mb.action) {
                         case BtnAction::MenuRotate:
                             landscape_ = !landscape_;
@@ -1318,6 +1903,8 @@ private:
             }
             // Tap outside popover closes it cleanly
             moreOpen_ = false;
+            menuConfirmDelete_ = false;
+            syncWetInkTool();
             redrawAll(RefreshMode::FastUi);
             return (y < kToolbarH);
         }
@@ -1332,6 +1919,16 @@ private:
             return false;
         }
 
+        if (overviewOpen_) {
+            lastUiTapMs_ = nowMs;
+            if (y < kToolbarH) {
+                handleToolbarTap(x, y);
+            } else {
+                handleOverviewTap(x, y);
+            }
+            return true;
+        }
+
         if (y >= kToolbarH) return false;
         lastUiTapMs_ = nowMs;
         handleToolbarTap(x, y);
@@ -1341,6 +1938,15 @@ private:
     void handleToolbarTap(int x, int y) {
         for (const auto& b : buttons_) {
             if (!b.rect.contains(x, y)) continue;
+            if (b.action == BtnAction::PageOverview) {
+                if (overviewOpen_) closeOverview(true);
+                else openOverview();
+                return;
+            }
+            const bool wasOverview = overviewOpen_;
+            if (wasOverview && b.action != BtnAction::CloseApp) {
+                closeOverview(false);
+            }
             switch (b.action) {
                 case BtnAction::ToolPen: selectTool(0); break;
                 case BtnAction::ToolHighlighter: selectTool(1); break;
@@ -1368,15 +1974,17 @@ private:
                     client_->enqueue(wire::encodeSetTemplate(templateId_));
                     redrawAll(RefreshMode::Quality);
                     return;
-                case BtnAction::Undo: doUndo(true); return;
-                case BtnAction::Redo: doRedo(true); return;
-                case BtnAction::Clear: doClear(true); return;
-                case BtnAction::PagePrev: doPagePrev(true); return;
+                case BtnAction::Undo: doUndo(true); if (wasOverview) redrawAll(RefreshMode::Quality); return;
+                case BtnAction::Redo: doRedo(true); if (wasOverview) redrawAll(RefreshMode::Quality); return;
+                case BtnAction::Clear: doClear(true); if (wasOverview) redrawAll(RefreshMode::Quality); return;
+                case BtnAction::PagePrev: doPagePrev(true); if (wasOverview && pageIndex_ == 0) redrawAll(RefreshMode::Quality); return;
                 case BtnAction::PageNext: doPageNext(true); return;
                 case BtnAction::PageNew: doPageNew(true); return;
                 case BtnAction::MoreMenu:
                     moreOpen_ = !moreOpen_;
+                    menuConfirmDelete_ = false;
                     lastClockStr_ = formatClockHHMM();
+                    syncWetInkTool();
                     redrawAll(RefreshMode::FastUi);
                     return;
                 case BtnAction::CloseApp: quitRequested_ = true; return;
@@ -1386,7 +1994,11 @@ private:
             if (tool_ != 5) {
                 client_->enqueue(wire::encodeSetTool(tool_, color_, width_));
             }
-            redrawToolbar(RefreshMode::FastUi);
+            if (wasOverview) {
+                redrawAll(RefreshMode::Quality);
+            } else {
+                redrawToolbar(RefreshMode::FastUi);
+            }
             return;
         }
     }
@@ -1454,7 +2066,11 @@ private:
             saveToolMemory();
         }
         syncWetInkTool();
-        redrawAll(RefreshMode::Quality);
+        if (overviewOpen_) {
+            redrawToolbar(RefreshMode::FastUi);
+        } else {
+            redrawAll(RefreshMode::Quality);
+        }
     }
 
     void applySyncBackdrop(const std::vector<uint8_t>& buf) {
@@ -1462,7 +2078,7 @@ private:
             const bool had = !backdropRgb_.empty();
             std::vector<uint8_t>().swap(backdropRgb_);
             backdropW_ = backdropH_ = 0;
-            if (had) redrawCanvas(RefreshMode::Quality);
+            if (had && !overviewOpen_) redrawCanvas(RefreshMode::Quality);
             return;
         }
         const uint16_t bw = static_cast<uint16_t>(buf[0]) | (static_cast<uint16_t>(buf[1]) << 8);
@@ -1491,7 +2107,7 @@ private:
         }
         backdropW_ = bw;
         backdropH_ = bh;
-        redrawCanvas(RefreshMode::Quality);
+        if (!overviewOpen_) redrawCanvas(RefreshMode::Quality);
     }
 
     void handleServerCmd(const InboundCmd& cmd) {
@@ -1507,13 +2123,17 @@ private:
                 break;
             case MsgType::SetTemplate:
                 templateId_ = cmd.a % 4;
-                redrawAll(RefreshMode::Quality);
+                if (overviewOpen_) redrawToolbar(RefreshMode::FastUi);
+                else redrawAll(RefreshMode::Quality);
                 break;
             case MsgType::SyncPage:
                 applySyncPage(cmd.payload);
                 break;
             case MsgType::SyncBackdrop:
                 applySyncBackdrop(cmd.payload);
+                break;
+            case MsgType::SyncOverview:
+                applySyncOverview(cmd.payload);
                 break;
             case MsgType::CtrlUndo: doUndo(false); break;
             case MsgType::CtrlRedo: doRedo(false); break;
@@ -1654,8 +2274,8 @@ private:
             }
         }
 
-        // Tap on toolbar / collapsed pill / open `...` popover with stylus (or top margin when bar hidden)
-        const bool inUiZone = moreOpen_ || (e.pos.y < kToolbarH);
+        // Tap on toolbar / collapsed pill / open `...` popover / Page Overview with stylus
+        const bool inUiZone = moreOpen_ || overviewOpen_ || (e.pos.y < kToolbarH);
         if (inUiZone) {
             if (e.type == PenEvent::Type::Down) {
                 penOnToolbar_ = true;
@@ -1836,6 +2456,16 @@ private:
     bool leftHanded_ = false;
     bool toolbarHidden_ = false;
     bool moreOpen_ = false;
+    bool menuConfirmDelete_ = false;
+    bool overviewOpen_ = false;
+    size_t overviewOffset_ = 0;
+    size_t overviewTotal_ = 1;
+    int overviewConfirmDeletePage_ = -1;
+    std::vector<OverviewCard> overviewCards_;
+    Rect overviewNewBtn_{};
+    Rect overviewCloseBtn_{};
+    Rect overviewPrevBtn_{};
+    Rect overviewNextBtn_{};
     bool snapEnabled_ = true;
     bool landscape_ = false;
     bool orientationLockedByUs_ = false;

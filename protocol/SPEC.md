@@ -97,6 +97,12 @@ Why normalized `u16` coordinates?
   - `i16 dx_q`, `i16 dy_q`: normalized shift scaled by `32767` (`-1.0 .. +1.0`)
   - `u16 count`, followed by `count × u16` stroke indices on the current page
 
+### Page Navigation & Overview Frames (Kindle → Server)
+
+- `0x26` — `PAGE_GOTO` (`3` bytes total): `u16 page_index` — jump directly to a page.
+- `0x27` — `PAGE_DELETE` (`3` bytes total): `u16 page_index` (`0xFFFF` = active page) — delete a page and sync the neighbor page.
+- `0x28` — `REQ_OVERVIEW` (`5` bytes total): `u16 offset`, `u16 limit` — request a paginated window of lightweight page preview cards.
+
 ### Page Hydration Frame (Server → Kindle, variable length)
 
 - `0x30` — `SYNC_PAGE`
@@ -113,7 +119,15 @@ Why normalized `u16` coordinates?
     - `u16 width`, `u16 height`, `u8 channels` (`1` = 8-bit grayscale for B&W Scribe, `3` = 24-bit RGB for Colorsoft)
     - `zlib`-compressed packed pixel bytes (`width × height × channels`)
 
-> Control (`0x10`–`0x15`), `SET_TOOL` (`0x20`), `SET_TEMPLATE` (`0x23`), `SYNC_PAGE` (`0x30`), and `SYNC_BACKDROP` (`0x31`) frames are sent back over the same TCP socket to keep the native Kindle app 100% synchronized across multi-week lecture series and PDF slide decks.
+### Page Overview Window Frame (Server → Kindle, variable length)
+
+- `0x32` — `SYNC_OVERVIEW`
+  - `u32 payload_len`: byte length of the following payload (max 4 MB)
+  - Payload:
+    - `u16 total_pages`, `u16 current_index`, `u16 offset`, `u16 card_count`
+    - For each card: `u16 page_index`, `u8 flags` (`bit 0` = backdrop/layers, `bit 1` = pinned), `u8 label_len`, `u16 stroke_count`, `label_bytes`, downsampled strokes (`u8 tool`, `u8 color`, `u16 pt_count`, `pt_count × (u8 x, u8 y)`), and optional miniature backdrop/layer composite (`u16 thumb_w`, `u16 thumb_h`, `u8 thumb_ch`, `u32 zlen`, `zlib_pixels`).
+
+> Control (`0x10`–`0x15`), `SET_TOOL` (`0x20`), `SET_TEMPLATE` (`0x23`), `SYNC_PAGE` (`0x30`), `SYNC_BACKDROP` (`0x31`), and `SYNC_OVERVIEW` (`0x32`) frames keep the native Kindle app 100% synchronized across multi-week lecture series and PDF slide decks.
 
 ## 3. Transport Notes
 
