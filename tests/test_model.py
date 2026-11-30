@@ -133,6 +133,47 @@ class ModelFeatureTests(unittest.TestCase):
         b.handle_pen(ss.MSG_PEN_UP, 0.6, 0.5, 0.0, 0, 120)
         self.assertEqual(len(b.page.strokes), 0)
 
+    def test_reorder_undo_delete_and_edit_strokes(self) -> None:
+        b = ss.BoardState()
+        b.set_page_bookmark(0, "Alpha")
+        b.page_new()
+        b.set_page_bookmark(1, "Beta")
+        b.page_new()
+        b.set_page_bookmark(2, "Gamma")
+        b.pin_page(0)  # pin "Alpha"
+        b.switch_page(1)  # active = "Beta"
+
+        # Move "Alpha" from index 0 -> index 2: order becomes [Beta, Gamma, Alpha]
+        b.reorder_page(0, 2)
+        self.assertEqual([p.bookmark for p in b.pages], ["Beta", "Gamma", "Alpha"])
+        self.assertEqual(b.current_index, 0)  # still on "Beta"
+        self.assertEqual(b.pinned_page_index, 2)  # still pinned to "Alpha"
+
+        # Delete "Gamma" (index 1), then undo delete -> restores "Gamma" at index 1
+        b.delete_page(1)
+        self.assertEqual([p.bookmark for p in b.pages], ["Beta", "Alpha"])
+        b.undo_delete_page()
+        self.assertEqual([p.bookmark for p in b.pages], ["Beta", "Gamma", "Alpha"])
+        self.assertEqual(b.current_index, 1)
+
+        # Batch edit strokes: recolor, duplicate, delete + undo
+        b.handle_pen(ss.MSG_PEN_DOWN, 0.2, 0.2, 0.7, 0, 1)
+        b.handle_pen(ss.MSG_PEN_UP, 0.3, 0.3, 0.0, 0, 2)
+        self.assertEqual(len(b.page.strokes), 1)
+        self.assertEqual(b.page.strokes[0]["color"], 0)
+
+        b.edit_strokes(2, 3, [0])  # recolor to coral (3)
+        self.assertEqual(b.page.strokes[0]["color"], 3)
+
+        b.edit_strokes(3, 0, [0])  # duplicate shifted by (+0.035, +0.035)
+        self.assertEqual(len(b.page.strokes), 2)
+        self.assertAlmostEqual(b.page.strokes[1]["points"][0][0], 0.235, places=3)
+
+        b.edit_strokes(1, 0, [0])  # delete original
+        self.assertEqual(len(b.page.strokes), 1)
+        b.undo()  # restores both strokes atomically
+        self.assertEqual(len(b.page.strokes), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

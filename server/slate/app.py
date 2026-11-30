@@ -31,6 +31,7 @@ from .protocol import (
     MSG_CTRL_REDO,
     MSG_CTRL_UNDO,
     MSG_DEVICE_STATUS,
+    MSG_EDIT_STROKES,
     MSG_MOVE_STROKES,
     MSG_PAGE_DELETE,
     MSG_PAGE_GOTO,
@@ -322,6 +323,14 @@ class SlateServer:
                     offset, limit = struct.unpack("<HH", raw)
                     if not shadow:
                         await self._sync_overview_to_device(int(offset), int(limit))
+                elif msg_type == MSG_EDIT_STROKES:
+                    head = await reader.readexactly(4)
+                    op, arg, cnt = struct.unpack("<BBH", head)
+                    if cnt > 4096:
+                        break
+                    idx_raw = await reader.readexactly(cnt * 2)
+                    indices = list(struct.unpack(f"<{cnt}H", idx_raw)) if cnt else []
+                    await self.broadcast(self.board.edit_strokes(int(op), int(arg), indices))
                 elif msg_type == MSG_CTRL_PING:
                     pass
                 else:
@@ -967,6 +976,18 @@ class SlateServer:
             idx = cmd.get("index")
             await self.broadcast(self.board.delete_page(None if idx is None else int(idx)))
             await self._sync_page_to_device()
+        elif kind == "page_undo_delete":
+            events = self.board.undo_delete_page()
+            if events:
+                await self.broadcast(events)
+                await self._sync_page_to_device()
+        elif kind == "page_reorder":
+            events = self.board.reorder_page(
+                int(cmd.get("fromIndex", 0)), int(cmd.get("toIndex", 0))
+            )
+            if events:
+                await self.broadcast(events)
+                await self._sync_page_to_device()
         elif kind == "clear_backdrop":
             await self.broadcast(self.board.set_page_backdrop(None))
             await self._sync_backdrop_to_device()

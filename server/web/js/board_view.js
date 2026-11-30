@@ -16,6 +16,7 @@ export class BoardView {
     this.store = store;
     this.isStage = !!opts.isStage;
     this.onToast = opts.onToast || (() => {});
+    this.onEditLayer = opts.onEditLayer || null;
 
     this.wrapEl = document.getElementById("boards-wrap");
     this.refPaneEl = document.getElementById("ref-pane");
@@ -128,7 +129,7 @@ export class BoardView {
   _getTexImage(tex, colorHex) {
     const key = `${colorHex}|${tex}`;
     if (this._texCache.has(key)) return this._texCache.get(key);
-    const { svg, ready } = renderTexToSvg(tex, colorHex, 26);
+    const { svg, ready } = renderTexToSvg(tex, colorHex, 72);
     if (!ready || !svg) return null;
     const img = new Image();
     img.onload = () => this.renderBackgrounds();
@@ -196,6 +197,7 @@ export class BoardView {
       grip.title = "Drag to resize";
 
       const startTransform = (mode, startEv) => {
+        if (startEv.detail >= 2 && mode === "move" && ly.kind === "latex") return;
         startEv.stopPropagation();
         startEv.preventDefault();
         const startX = startEv.clientX;
@@ -203,8 +205,11 @@ export class BoardView {
         const orig = { x: ly.x || 0, y: ly.y || 0, w: ly.w || 0.35, h: ly.h || 0.2 };
         const aspect = orig.w / Math.max(0.02, orig.h);
         let cur = { ...orig };
+        let moved = false;
 
         const onMove = (ev) => {
+          if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 2) return;
+          moved = true;
           const dx = (ev.clientX - startX) / Math.max(1, this.boardW);
           const dy = (ev.clientY - startY) / Math.max(1, this.boardH);
           if (mode === "move") {
@@ -224,12 +229,22 @@ export class BoardView {
         const onUp = () => {
           window.removeEventListener("pointermove", onMove);
           window.removeEventListener("pointerup", onUp);
-          this.store.send({ type: "update_layer", id: ly.id, patch: cur });
+          if (moved) {
+            this.store.send({ type: "update_layer", id: ly.id, patch: cur });
+          }
         };
         window.addEventListener("pointermove", onMove);
         window.addEventListener("pointerup", onUp);
       };
 
+      if (ly.kind === "latex") {
+        box.title = "Drag to move · Double-click to edit LaTeX";
+        box.addEventListener("dblclick", (e) => {
+          e.stopPropagation();
+          e.preventDefault();
+          if (this.onEditLayer) this.onEditLayer(ly);
+        });
+      }
       box.addEventListener("pointerdown", (e) => startTransform("move", e));
       grip.addEventListener("pointerdown", (e) => startTransform("resize", e));
 

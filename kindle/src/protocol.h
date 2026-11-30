@@ -35,6 +35,7 @@ enum class MsgType : uint8_t {
     PageGoto = 0x26,
     PageDelete = 0x27,
     ReqOverview = 0x28,
+    EditStrokes = 0x29,
     SyncPage = 0x30,
     SyncBackdrop = 0x31,
     SyncOverview = 0x32,
@@ -192,6 +193,18 @@ inline std::vector<uint8_t> encodeReqOverview(uint16_t offset, uint16_t limit) {
     buf.push_back(static_cast<uint8_t>(MsgType::ReqOverview));
     putU16(buf, offset);
     putU16(buf, limit);
+    return buf;
+}
+
+inline std::vector<uint8_t> encodeEditStrokes(uint8_t op, uint8_t arg, const std::vector<uint16_t>& indices) {
+    const uint16_t cnt = static_cast<uint16_t>(std::min<size_t>(indices.size(), 4096));
+    std::vector<uint8_t> buf;
+    buf.reserve(5 + static_cast<size_t>(cnt) * 2);
+    buf.push_back(static_cast<uint8_t>(MsgType::EditStrokes));
+    buf.push_back(op);
+    buf.push_back(arg);
+    putU16(buf, cnt);
+    for (uint16_t i = 0; i < cnt; ++i) putU16(buf, indices[i]);
     return buf;
 }
 

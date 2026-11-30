@@ -524,6 +524,19 @@ class LiveServerTests(unittest.IsolatedAsyncioTestCase):
             pidx4, pcnt4, _, _, _, _, scnt4 = struct.unpack("<HHBBBBH", p4[:10])
             self.assertEqual((pidx4, pcnt4, scnt4), (0, 1, 1))
             self.assertEqual(len(self.server.board.pages), 1)
+
+            # 5. Lasso action pill over TCP: MSG_EDIT_STROKES (recolor=2, duplicate=3, delete=1)
+            dev_w.write(struct.pack("<BBBHH", ss.MSG_EDIT_STROKES, 2, 4, 1, 0))  # recolor stroke 0 -> mint (4)
+            dev_w.write(struct.pack("<BBBHH", ss.MSG_EDIT_STROKES, 3, 0, 1, 0))  # duplicate stroke 0
+            dev_w.write(struct.pack("<BBBHH", ss.MSG_EDIT_STROKES, 1, 0, 1, 0))  # delete original stroke 0
+            # Synchronize with a ping + page_goto to ensure server processed all 3 edit frames
+            dev_w.write(struct.pack("<BH", ss.MSG_PAGE_GOTO, 0))
+            await dev_w.drain()
+            t5, p5 = await read_frame(dev_r)
+            self.assertEqual(t5, ss.MSG_SYNC_PAGE)
+            self.assertEqual(len(self.server.board.page.strokes), 1)
+            self.assertEqual(self.server.board.page.strokes[0]["color"], 4)
+            self.assertAlmostEqual(self.server.board.page.strokes[0]["points"][0][0], 0.535, places=2)
         finally:
             dev_w.close()
             await dev_w.wait_closed()

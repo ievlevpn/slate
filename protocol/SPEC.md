@@ -102,6 +102,7 @@ Why normalized `u16` coordinates?
 - `0x26` — `PAGE_GOTO` (`3` bytes total): `u16 page_index` — jump directly to a page.
 - `0x27` — `PAGE_DELETE` (`3` bytes total): `u16 page_index` (`0xFFFF` = active page) — delete a page and sync the neighbor page.
 - `0x28` — `REQ_OVERVIEW` (`5` bytes total): `u16 offset`, `u16 limit` — request a paginated window of lightweight page preview cards.
+- `0x29` — `EDIT_STROKES` (variable length): `u8 op` (`1` = delete, `2` = recolor to `arg`, `3` = duplicate with `(+0.035, +0.035)` offset), `u8 arg`, `u16 count`, followed by `count × u16` stroke indices on the current page.
 
 ### Page Hydration Frame (Server → Kindle, variable length)
 

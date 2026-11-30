@@ -161,6 +161,7 @@ class BoardState:
         self._ignored_stroke: bool = False
         self._erase_before_strokes: list[dict[str, Any]] | None = None
         self._erase_mutated: bool = False
+        self._last_deleted_page: tuple[int, Page, int | None] | None = None
 
         self.device: dict[str, Any] = {
             "connected": False,
@@ -228,6 +229,7 @@ class BoardState:
 
     def load_from_storage(self, data: dict[str, Any]) -> None:
         self.active_stroke = None
+        self._last_deleted_page = None
         self.active_erasing = False
         self._ignored_stroke = False
         self._erase_before_strokes = None
@@ -579,6 +581,48 @@ class BoardState:
         self._touch()
         return [self._page_event()]
 
+    def edit_strokes(self, op: int, arg: int, indices: list[int]) -> list[dict[str, Any]]:
+        """Batch edit selected strokes on the current page: 1=delete, 2=recolor, 3=duplicate."""
+        if self.active_stroke is not None:
+            self._finish_stroke()
+        valid = sorted({int(i) for i in indices if 0 <= int(i) < len(self.page.strokes)})
+        if not valid:
+            return []
+        before = list(self.page.strokes)
+        if op == 1:
+            valid_set = set(valid)
+            after = [s for idx, s in enumerate(before) if idx not in valid_set]
+        elif op == 2:
+            col = max(0, min(4, int(arg)))
+            after = list(before)
+            for idx in valid:
+                ns = dict(after[idx])
+                ns["color"] = col
+                after[idx] = ns
+        elif op == 3:
+            after = list(before)
+            dx, dy = 0.035, 0.035
+            for idx in valid:
+                src = before[idx]
+                ns = copy.deepcopy(src)
+                ns["id"] = self._next_stroke_id
+                self._next_stroke_id += 1
+                ns["points"] = [
+                    [
+                        round(max(0.0, min(1.0, float(p[0]) + dx)), 5),
+                        round(max(0.0, min(1.0, float(p[1]) + dy)), 5),
+                        p[2] if len(p) > 2 else 0.65,
+                    ]
+                    for p in (src.get("points") or [])
+                ]
+                after.append(ns)
+        else:
+            return []
+        self.page.strokes = after
+        self._push_undo({"op": "replace_page_strokes", "before": before, "after": list(after)})
+        self._touch()
+        return [self._page_event()]
+
     def handle_pen(
         self,
         msg_type: int,
@@ -829,13 +873,51 @@ class BoardState:
         if len(self.pages) <= 1:
             return self.clear_page()
         idx = self.current_index if index is None else max(0, min(len(self.pages) - 1, index))
-        self.pages.pop(idx)
+        old_pin = self.pinned_page_index
+        removed = self.pages.pop(idx)
+        self._last_deleted_page = (idx, removed, old_pin)
         if self.pinned_page_index is not None:
             if self.pinned_page_index == idx:
                 self.pinned_page_index = None
             elif self.pinned_page_index > idx:
                 self.pinned_page_index -= 1
         self.current_index = min(self.current_index, len(self.pages) - 1)
+        self._touch()
+        return [self._page_event()]
+
+    def undo_delete_page(self) -> list[dict[str, Any]]:
+        if self._last_deleted_page is None:
+            return []
+        idx, page_obj, old_pin = self._last_deleted_page
+        self._last_deleted_page = None
+        insert_at = max(0, min(len(self.pages), idx))
+        self.pages.insert(insert_at, page_obj)
+        if old_pin is not None and 0 <= old_pin < len(self.pages):
+            self.pinned_page_index = old_pin
+        elif self.pinned_page_index is not None and self.pinned_page_index >= insert_at:
+            self.pinned_page_index += 1
+        self.current_index = insert_at
+        self._touch()
+        return [self._page_event()]
+
+    def reorder_page(self, from_index: int, to_index: int) -> list[dict[str, Any]]:
+        n = len(self.pages)
+        if n <= 1:
+            return []
+        src = max(0, min(n - 1, int(from_index)))
+        dst = max(0, min(n - 1, int(to_index)))
+        if src == dst:
+            return []
+        cur_page = self.pages[self.current_index]
+        pin_page = (
+            self.pages[self.pinned_page_index]
+            if self.pinned_page_index is not None and 0 <= self.pinned_page_index < n
+            else None
+        )
+        moved = self.pages.pop(src)
+        self.pages.insert(dst, moved)
+        self.current_index = self.pages.index(cur_page)
+        self.pinned_page_index = self.pages.index(pin_page) if pin_page is not None else None
         self._touch()
         return [self._page_event()]
 

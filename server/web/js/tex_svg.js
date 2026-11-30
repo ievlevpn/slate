@@ -74,7 +74,7 @@ export function renderTexToSvg(tex, color = "#f2efe6", exPx = 18) {
 }
 
 // Rasterize MathJax SVG into a crisp HiDPI transparent PNG Blob for server storage & PDF export
-export function renderTexToPngBlob(tex, color = "#ffffff", exPx = 32) {
+export function renderTexToPngBlob(tex, color = "#ffffff", exPx = 44) {
   const { svg, width, height, ready } = renderTexToSvg(tex, color, exPx);
   if (!ready || !svg) {
     return Promise.reject(new Error("MathJax is still loading — try again in a moment"));

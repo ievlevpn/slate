@@ -15,14 +15,40 @@ const store = new SlateStore();
 
 const toastEl = document.getElementById("toast");
 let toastTimer = null;
-function showToast(msg) {
-  toastEl.textContent = msg;
+function showToast(msg, actionLabel = "", onAction = null) {
+  toastEl.innerHTML = "";
+  const span = document.createElement("span");
+  span.textContent = msg;
+  toastEl.appendChild(span);
+  if (actionLabel && typeof onAction === "function") {
+    const btn = document.createElement("button");
+    btn.className = "toast-action";
+    btn.textContent = actionLabel;
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      clearTimeout(toastTimer);
+      toastEl.classList.remove("show", "interactive");
+      onAction();
+    });
+    toastEl.appendChild(btn);
+    toastEl.classList.add("interactive");
+  } else {
+    toastEl.classList.remove("interactive");
+  }
   toastEl.classList.add("show");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2200);
+  const ttl = actionLabel ? 5500 : 2200;
+  toastTimer = setTimeout(() => toastEl.classList.remove("show", "interactive"), ttl);
 }
 
-const board = new BoardView(store, { isStage: false, onToast: showToast });
+let editingLayer = null;
+const board = new BoardView(store, {
+  isStage: false,
+  onToast: showToast,
+  onEditLayer: (ly) => {
+    if (ly && ly.kind === "latex") openLatexModal(ly.tex || "", ly);
+  },
+});
 
 // DOM elements
 const sessionTitleEl = document.getElementById("session-title");
@@ -220,16 +246,36 @@ function renderThumbnails() {
     }
   }
 
+  let dragFromIdx = -1;
   store.pages.forEach((pg, idx) => {
     const card = document.createElement("div");
     card.className = "thumb-card" + (idx === store.pageIndex ? " active" : "");
+    card.draggable = store.pages.length > 1;
+    card.dataset.pageIdx = String(idx);
 
     const c = document.createElement("canvas");
     c.width = 220;
     c.height = 165;
     const ctx = c.getContext("2d");
-    renderPageBackground(ctx, 220, 165, view.theme, view.template, null, !!view.chalkifySlides);
-    const drawThumbStrokes = (strokes) => {
+    const themeObj = getTheme(view.theme);
+
+    let bgImg = null;
+    const layerEntries = [];
+    const repaintThumb = () => {
+      renderPageBackground(ctx, 220, 165, view.theme, view.template, bgImg, !!view.chalkifySlides);
+      for (const entry of layerEntries) {
+        const { ly, img } = entry;
+        if (!img || !img.complete || img.naturalWidth <= 0) continue;
+        const bx = (ly.x || 0) * 220;
+        const by = (ly.y || 0) * 165;
+        const bw = (ly.w || 0.35) * 220;
+        const bh = (ly.h || 0.2) * 165;
+        const sc = Math.min(bw / img.naturalWidth, bh / img.naturalHeight);
+        const dw = img.naturalWidth * sc;
+        const dh = img.naturalHeight * sc;
+        ctx.drawImage(img, bx + (bw - dw) * 0.5, by + (bh - dh) * 0.5, dw, dh);
+      }
+      const strokes = pg.strokes || [];
       for (const s of strokes) {
         if (s.tool === "highlighter") drawStroke(ctx, s, view.rotation || 0, 220, 165, view.theme);
       }
@@ -237,15 +283,30 @@ function renderThumbnails() {
         if (s.tool !== "highlighter") drawStroke(ctx, s, view.rotation || 0, 220, 165, view.theme);
       }
     };
+
     if (pg.backdrop) {
       const img = new Image();
-      img.onload = () => {
-        renderPageBackground(ctx, 220, 165, view.theme, view.template, img, !!view.chalkifySlides);
-        drawThumbStrokes(pg.strokes || []);
-      };
+      img.onload = () => { bgImg = img; repaintThumb(); };
       img.src = pg.backdrop;
     }
-    drawThumbStrokes(pg.strokes || []);
+    for (const ly of (pg.layers || [])) {
+      let img = null;
+      if (ly.kind === "latex" && ly.tex) {
+        const col = themeObj.palette[(ly.color || 0) % themeObj.palette.length];
+        const { svg, ready } = renderTexToSvg(ly.tex, col, 32);
+        if (ready && svg) {
+          img = new Image();
+          img.onload = repaintThumb;
+          img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+        }
+      } else if (ly.src) {
+        img = new Image();
+        img.onload = repaintThumb;
+        img.src = ly.src;
+      }
+      if (img) layerEntries.push({ ly, img });
+    }
+    repaintThumb();
 
     const foot = document.createElement("div");
     foot.className = "thumb-foot";
@@ -296,7 +357,56 @@ function renderThumbnails() {
     delBtn.title = "Delete page";
     delBtn.addEventListener("click", (e) => {
       e.stopPropagation();
+      const hadMultiple = store.pages.length > 1;
       store.send({ type: "page_delete", index: idx });
+      if (hadMultiple) {
+        showToast(`Deleted Page ${idx + 1}`, "Undo", () => {
+          store.send({ type: "page_undo_delete" });
+        });
+      }
+    });
+
+    // Drag-to-reorder pages inside the Pages drawer
+    card.addEventListener("dragstart", (e) => {
+      dragFromIdx = idx;
+      card.classList.add("dragging");
+      e.dataTransfer.effectAllowed = "move";
+      try { e.dataTransfer.setData("text/x-slate-page", String(idx)); } catch {}
+    });
+    card.addEventListener("dragend", () => {
+      dragFromIdx = -1;
+      card.classList.remove("dragging");
+      pagesList.querySelectorAll(".thumb-card").forEach((el) => {
+        el.classList.remove("drag-over-before", "drag-over-after");
+      });
+    });
+    card.addEventListener("dragover", (e) => {
+      if (dragFromIdx < 0 || dragFromIdx === idx) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.dropEffect = "move";
+      const rect = card.getBoundingClientRect();
+      const before = (e.clientY - rect.top) < rect.height * 0.5;
+      card.classList.toggle("drag-over-before", before);
+      card.classList.toggle("drag-over-after", !before);
+    });
+    card.addEventListener("dragleave", () => {
+      card.classList.remove("drag-over-before", "drag-over-after");
+    });
+    card.addEventListener("drop", (e) => {
+      if (dragFromIdx < 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = card.getBoundingClientRect();
+      const before = (e.clientY - rect.top) < rect.height * 0.5;
+      let targetIdx = before ? idx : idx + 1;
+      if (dragFromIdx < targetIdx) targetIdx -= 1;
+      const from = dragFromIdx;
+      dragFromIdx = -1;
+      card.classList.remove("drag-over-before", "drag-over-after");
+      if (from !== targetIdx) {
+        store.send({ type: "page_reorder", fromIndex: from, toIndex: targetIdx });
+      }
     });
 
     acts.append(pinBtn, bmBtn, dupBtn, delBtn);
@@ -588,6 +698,7 @@ fileInput.addEventListener("change", () => {
 });
 
 window.addEventListener("dragover", (e) => {
+  if (!e.dataTransfer?.types?.includes("Files")) return;
   e.preventDefault();
   dropOverlay.classList.add("visible");
 });
@@ -595,9 +706,10 @@ window.addEventListener("dragleave", (e) => {
   if (e.relatedTarget === null) dropOverlay.classList.remove("visible");
 });
 window.addEventListener("drop", (e) => {
-  e.preventDefault();
   dropOverlay.classList.remove("visible");
-  if (e.dataTransfer?.files?.[0]) handleFileImport(e.dataTransfer.files[0]);
+  if (!e.dataTransfer?.files?.[0]) return;
+  e.preventDefault();
+  handleFileImport(e.dataTransfer.files[0]);
 });
 
 // LaTeX snippet modal & ⌘V clipboard paste (images & LaTeX)
@@ -609,16 +721,27 @@ function updateLatexPreview() {
     return;
   }
   const pal = getTheme(store.view.theme).palette;
-  const col = pal[(store.tool.color || 0) % pal.length];
-  const { svg, ready } = renderTexToSvg(tex, col, 18);
+  const colorSlot = editingLayer ? (editingLayer.color || 0) : (store.tool.color || 0);
+  const col = pal[colorSlot % pal.length];
+  const { svg, ready } = renderTexToSvg(tex, col, 20);
   latexPreview.innerHTML = ready && svg
     ? svg
     : '<span style="color:var(--muted);font-size:12px">Loading TeX engine…</span>';
 }
 
-function openLatexModal(initialTex = "") {
+function closeLatexModal() {
+  editingLayer = null;
+  latexModal?.classList.add("closed");
+}
+
+function openLatexModal(initialTex = "", layerToEdit = null) {
   if (!latexModal) return;
   closePopovers();
+  editingLayer = layerToEdit;
+  const titleEl = latexModal.querySelector("h2");
+  const submitBtn = document.getElementById("btn-insert-latex");
+  if (titleEl) titleEl.textContent = layerToEdit ? "Edit LaTeX Equation" : "Insert LaTeX Equation";
+  if (submitBtn) submitBtn.textContent = layerToEdit ? "Update Equation" : "Insert on Board";
   latexInput.value = initialTex;
   latexModal.classList.remove("closed");
   updateLatexPreview();
@@ -629,14 +752,27 @@ async function commitLatexLayer() {
   const tex = (latexInput?.value || "").trim();
   if (!tex) return;
   try {
-    const { blob, width, height } = await renderTexToPngBlob(tex, "#ffffff", 28);
+    const { blob, width, height } = await renderTexToPngBlob(tex, "#ffffff", 44);
     const res = await store.uploadLayer(blob, "equation.png");
     if (!res.ok) {
       showToast("Equation upload failed");
       return;
     }
     const boardAspect = Math.max(0.3, board.boardW / Math.max(1, board.boardH));
-    const wNorm = Math.min(0.68, Math.max(0.16, (width / 700)));
+    if (editingLayer) {
+      const targetId = editingLayer.id;
+      const keepW = Math.min(0.85, Math.max(0.10, editingLayer.w || 0.35));
+      const newH = Math.min(0.65, Math.max(0.04, (keepW * boardAspect) * (height / Math.max(1, width))));
+      store.send({
+        type: "update_layer",
+        id: targetId,
+        patch: { tex, src: res.url, w: keepW, h: newH },
+      });
+      closeLatexModal();
+      showToast("Updated LaTeX equation");
+      return;
+    }
+    const wNorm = Math.min(0.68, Math.max(0.16, (width / 1100)));
     const hNorm = Math.min(0.45, Math.max(0.05, (wNorm * boardAspect) * (height / Math.max(1, width))));
     store.send({
       type: "add_layer",
@@ -651,22 +787,22 @@ async function commitLatexLayer() {
         h: hNorm,
       },
     });
-    latexModal.classList.add("closed");
-    showToast("Inserted LaTeX equation — hover to drag/resize");
+    closeLatexModal();
+    showToast("Inserted LaTeX equation — drag, resize, or double-click to edit");
   } catch (err) {
     showToast(`LaTeX render error: ${err.message || err}`);
   }
 }
 
-document.getElementById("btn-latex")?.addEventListener("click", () => openLatexModal(""));
-document.getElementById("btn-close-latex")?.addEventListener("click", () => latexModal.classList.add("closed"));
+document.getElementById("btn-latex")?.addEventListener("click", () => openLatexModal("", null));
+document.getElementById("btn-close-latex")?.addEventListener("click", closeLatexModal);
 latexModal?.addEventListener("click", (e) => {
-  if (e.target === latexModal) latexModal.classList.add("closed");
+  if (e.target === latexModal) closeLatexModal();
 });
 latexInput?.addEventListener("input", updateLatexPreview);
 latexInput?.addEventListener("keydown", (e) => {
   if (e.key === "Enter") { e.preventDefault(); commitLatexLayer(); }
-  else if (e.key === "Escape") latexModal.classList.add("closed");
+  else if (e.key === "Escape") closeLatexModal();
 });
 document.getElementById("btn-insert-latex")?.addEventListener("click", commitLatexLayer);
 

@@ -752,6 +752,59 @@ private:
                 r.y += (lassoDragCur_.y - lassoDragStart_.y);
             }
             gfx_.strokeDashedRect(r, boxCol, 3, 14, 10);
+            if (!lassoDragging_ && !lassoBarRect_.empty()) {
+                drawLassoActionBar();
+            }
+        }
+    }
+
+    void drawLassoActionBar() {
+        gfx_.fillRoundRect(lassoBarRect_, 14, {252, 252, 254});
+        gfx_.strokeRoundRect(lassoBarRect_, 14, {56, 58, 66}, 3);
+
+        // DELETE button
+        const RGB delBg = disp_.hasColorPanel() ? RGB{252, 238, 240} : RGB{242, 242, 245};
+        const RGB delFg = disp_.hasColorPanel() ? RGB{186, 28, 46} : RGB{22, 22, 26};
+        const RGB delBorder = disp_.hasColorPanel() ? RGB{218, 136, 145} : RGB{164, 164, 170};
+        gfx_.fillRoundRect(lassoDelRect_, 10, delBg);
+        gfx_.strokeRoundRect(lassoDelRect_, 10, delBorder, 2);
+        {
+            const std::string lbl = "DELETE";
+            const int tw = gfx_.measureText(lbl, 2);
+            gfx_.drawText(lassoDelRect_.x + (lassoDelRect_.w - tw) / 2,
+                          lassoDelRect_.y + (lassoDelRect_.h - 14) / 2, lbl, 2, delFg);
+        }
+
+        // COLOR button (shows preview dot of next color slot)
+        gfx_.fillRoundRect(lassoColRect_, 10, {242, 242, 245});
+        gfx_.strokeRoundRect(lassoColRect_, 10, {164, 164, 170}, 2);
+        {
+            const uint8_t nextCol = lassoColorCycle_ % 5;
+            const std::string lbl = "COLOR";
+            const int tw = gfx_.measureText(lbl, 2);
+            const int dotR = 10;
+            const int totalW = dotR * 2 + 10 + tw;
+            const int startX = lassoColRect_.x + (lassoColRect_.w - totalW) / 2;
+            const int cy = lassoColRect_.y + lassoColRect_.h / 2;
+            if (disp_.hasColorPanel()) {
+                gfx_.fillCircle(startX + dotR, cy, dotR, kEinkColors[nextCol]);
+                gfx_.strokeCircle(startX + dotR, cy, dotR + 1, {110, 110, 116}, 2);
+            } else {
+                const RGB fill = (nextCol == 0) ? RGB{20, 20, 20} : RGB{224, 224, 224};
+                gfx_.fillCircle(startX + dotR, cy, dotR, fill);
+                gfx_.strokeCircle(startX + dotR, cy, dotR, {60, 60, 60}, 2);
+            }
+            gfx_.drawText(startX + dotR * 2 + 10, cy - 7, lbl, 2, {22, 22, 26});
+        }
+
+        // COPY button
+        gfx_.fillRoundRect(lassoCopyRect_, 10, {242, 242, 245});
+        gfx_.strokeRoundRect(lassoCopyRect_, 10, {164, 164, 170}, 2);
+        {
+            const std::string lbl = "COPY";
+            const int tw = gfx_.measureText(lbl, 2);
+            gfx_.drawText(lassoCopyRect_.x + (lassoCopyRect_.w - tw) / 2,
+                          lassoCopyRect_.y + (lassoCopyRect_.h - 14) / 2, lbl, 2, {22, 22, 26});
         }
     }
 
@@ -1161,13 +1214,22 @@ private:
         const bool had = !selectedIdx_.empty();
         selectedIdx_.clear();
         selectionRect_ = {};
+        lassoBarRect_ = {};
+        lassoDelRect_ = {};
+        lassoColRect_ = {};
+        lassoCopyRect_ = {};
         lassoPoly_.clear();
         lassoDragging_ = false;
+        lassoOnBar_ = false;
         if (had && redraw) redrawCanvas(RefreshMode::Quality);
     }
 
     void recomputeSelectionRect() {
         selectionRect_ = {};
+        lassoBarRect_ = {};
+        lassoDelRect_ = {};
+        lassoColRect_ = {};
+        lassoCopyRect_ = {};
         if (selectedIdx_.empty()) return;
         int minX = disp_.width(), minY = disp_.height(), maxX = 0, maxY = kToolbarH;
         bool any = false;
@@ -1191,7 +1253,91 @@ private:
                 selectionRect_.h -= (kToolbarH - selectionRect_.y);
                 selectionRect_.y = kToolbarH;
             }
+            // Place floating Lasso Action Pill above selection (or below if near top toolbar)
+            const int W = disp_.width();
+            const int H = disp_.height();
+            constexpr int barW = 468;
+            constexpr int barH = 66;
+            constexpr int innerPad = 8;
+            constexpr int gap = 8;
+            const int bx = std::clamp(selectionRect_.x + (selectionRect_.w - barW) / 2, 16, std::max(16, W - barW - 16));
+            int by = selectionRect_.y - barH - 14;
+            if (by < kToolbarH + 10) {
+                by = std::min(H - barH - 16, selectionRect_.y + selectionRect_.h + 14);
+            }
+            lassoBarRect_ = {bx, by, barW, barH};
+            const int btnW = (barW - 2 * innerPad - 2 * gap) / 3;
+            const int btnH = barH - 2 * innerPad;
+            lassoDelRect_ = {bx + innerPad, by + innerPad, btnW, btnH};
+            lassoColRect_ = {bx + innerPad + btnW + gap, by + innerPad, btnW, btnH};
+            lassoCopyRect_ = {bx + innerPad + 2 * (btnW + gap), by + innerPad, btnW, btnH};
+
+            // Seed next color cycle slot different from first selected stroke's color
+            if (selectedIdx_[0] < page().strokes.size()) {
+                lassoColorCycle_ = static_cast<uint8_t>((page().strokes[selectedIdx_[0]].color + 1) % 5);
+            }
         }
+    }
+
+    bool handleLassoBarTap(int x, int y) {
+        if (selectedIdx_.empty() || lassoBarRect_.empty() || !lassoBarRect_.contains(x, y)) return false;
+
+        std::vector<uint16_t> sortedIdx = selectedIdx_;
+        std::sort(sortedIdx.begin(), sortedIdx.end());
+        sortedIdx.erase(std::unique(sortedIdx.begin(), sortedIdx.end()), sortedIdx.end());
+
+        if (lassoDelRect_.contains(x, y)) {
+            pushUndoReplace(page().strokes);
+            std::vector<LocalStroke> kept;
+            kept.reserve(page().strokes.size());
+            size_t si = 0;
+            for (size_t i = 0; i < page().strokes.size(); ++i) {
+                if (si < sortedIdx.size() && sortedIdx[si] == static_cast<uint16_t>(i)) {
+                    ++si;
+                } else {
+                    kept.push_back(std::move(page().strokes[i]));
+                }
+            }
+            page().strokes = std::move(kept);
+            client_->enqueue(wire::encodeEditStrokes(1, 0, sortedIdx));
+            clearSelection(false);
+            redrawCanvas(RefreshMode::Quality);
+            return true;
+        }
+        if (lassoColRect_.contains(x, y)) {
+            const uint8_t nextCol = lassoColorCycle_ % 5;
+            lassoColorCycle_ = static_cast<uint8_t>((nextCol + 1) % 5);
+            pushUndoReplace(page().strokes);
+            for (uint16_t idx : sortedIdx) {
+                if (idx < page().strokes.size()) page().strokes[idx].color = nextCol;
+            }
+            client_->enqueue(wire::encodeEditStrokes(2, nextCol, sortedIdx));
+            redrawCanvas(RefreshMode::Quality);
+            return true;
+        }
+        if (lassoCopyRect_.contains(x, y)) {
+            pushUndoReplace(page().strokes);
+            std::vector<uint16_t> newSel;
+            newSel.reserve(sortedIdx.size());
+            constexpr float dx = 0.035f;
+            constexpr float dy = 0.035f;
+            for (uint16_t idx : sortedIdx) {
+                if (idx >= page().strokes.size()) continue;
+                LocalStroke dup = page().strokes[idx];
+                for (auto& pt : dup.pts) {
+                    pt.nx = std::clamp(pt.nx + dx, 0.0f, 1.0f);
+                    pt.ny = std::clamp(pt.ny + dy, 0.0f, 1.0f);
+                }
+                newSel.push_back(static_cast<uint16_t>(page().strokes.size()));
+                page().strokes.push_back(std::move(dup));
+            }
+            client_->enqueue(wire::encodeEditStrokes(3, 0, sortedIdx));
+            selectedIdx_ = std::move(newSel);
+            recomputeSelectionRect();
+            redrawCanvas(RefreshMode::Quality);
+            return true;
+        }
+        return true;  // absorbed tap inside pill frame
     }
 
     void tryHoldSnapActiveStroke() {
@@ -1929,6 +2075,11 @@ private:
             return true;
         }
 
+        if (!selectedIdx_.empty() && !lassoBarRect_.empty() && lassoBarRect_.contains(x, y)) {
+            lastUiTapMs_ = nowMs;
+            return handleLassoBarTap(x, y);
+        }
+
         if (y >= kToolbarH) return false;
         lastUiTapMs_ = nowMs;
         handleToolbarTap(x, y);
@@ -2174,7 +2325,10 @@ private:
 
         if (e.type == PenEvent::Type::Down) {
             penTouching_ = true;
-            if (!selectedIdx_.empty() && selectionRect_.contains(e.pos.x, e.pos.y)) {
+            if (!selectedIdx_.empty() && !lassoBarRect_.empty() && lassoBarRect_.contains(e.pos.x, e.pos.y)) {
+                lassoOnBar_ = true;
+                handleLassoBarTap(e.pos.x, e.pos.y);
+            } else if (!selectedIdx_.empty() && selectionRect_.contains(e.pos.x, e.pos.y)) {
                 lassoDragging_ = true;
                 lassoDragStart_ = lassoDragCur_ = e.pos;
                 lastLassoRedrawMs_ = steadyMs();
@@ -2185,6 +2339,7 @@ private:
                 lassoDashToggle_ = false;
             }
         } else if (e.type == PenEvent::Type::Move) {
+            if (lassoOnBar_) return;
             if (lassoDragging_) {
                 lassoDragCur_ = e.pos;
                 const int64_t now = steadyMs();
@@ -2207,6 +2362,10 @@ private:
             }
         } else if (e.type == PenEvent::Type::Up || e.type == PenEvent::Type::Leave) {
             penTouching_ = false;
+            if (lassoOnBar_) {
+                lassoOnBar_ = false;
+                return;
+            }
             if (lassoDragging_) {
                 lassoDragging_ = false;
                 const float dx = W > 1 ? static_cast<float>(lassoDragCur_.x - lassoDragStart_.x) / (W - 1) : 0.0f;
@@ -2489,6 +2648,12 @@ private:
     std::vector<GeomPt> lassoPoly_;
     std::vector<uint16_t> selectedIdx_;
     Rect selectionRect_{};
+    Rect lassoBarRect_{};
+    Rect lassoDelRect_{};
+    Rect lassoColRect_{};
+    Rect lassoCopyRect_{};
+    uint8_t lassoColorCycle_ = 1;
+    bool lassoOnBar_ = false;
     bool lassoDragging_ = false;
     Point lassoDragStart_{};
     Point lassoDragCur_{};

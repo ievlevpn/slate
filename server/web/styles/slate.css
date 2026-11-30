@@ -468,6 +468,37 @@ button.tb svg, #session-btn svg, #stage-btn svg {
   flex-direction: column;
   gap: 8px;
   padding-right: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+.drawer-list::-webkit-scrollbar,
+.bookmarks-bar::-webkit-scrollbar,
+.latex-preview::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.drawer-list::-webkit-scrollbar-track,
+.bookmarks-bar::-webkit-scrollbar-track,
+.latex-preview::-webkit-scrollbar-track {
+  background: transparent;
+}
+.drawer-list::-webkit-scrollbar-thumb,
+.bookmarks-bar::-webkit-scrollbar-thumb,
+.latex-preview::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.2);
+  border-radius: 999px;
+}
+.drawer-list::-webkit-scrollbar-thumb:hover,
+.bookmarks-bar::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.34);
+}
+body[data-theme="paper"] .drawer-list,
+body[data-theme="paper"] .bookmarks-bar {
+  scrollbar-color: rgba(15, 23, 42, 0.2) transparent;
+}
+body[data-theme="paper"] .drawer-list::-webkit-scrollbar-thumb,
+body[data-theme="paper"] .bookmarks-bar::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.18);
 }
 
 .thumb-card {
@@ -477,10 +508,13 @@ button.tb svg, #session-btn svg, #stage-btn svg {
   background: var(--btn-hover);
   border: 1.5px solid transparent;
   cursor: pointer;
-  transition: border-color 140ms ease, background 140ms ease;
+  transition: border-color 140ms ease, background 140ms ease, opacity 140ms ease;
 }
 .thumb-card:hover { background: var(--btn-active); }
 .thumb-card.active { border-color: var(--accent); }
+.thumb-card.dragging { opacity: 0.42; }
+.thumb-card.drag-over-before { box-shadow: inset 0 3px 0 var(--accent); }
+.thumb-card.drag-over-after { box-shadow: inset 0 -3px 0 var(--accent); }
 .thumb-card canvas {
   width: 100%;
   aspect-ratio: 4 / 3;
@@ -702,9 +736,28 @@ kbd {
   opacity: 0;
   pointer-events: none;
   z-index: 45;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
   transition: opacity 180ms ease, transform 180ms ease;
 }
 #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+#toast.show.interactive { pointer-events: auto; }
+.toast-action {
+  border: 1px solid var(--accent);
+  background: transparent;
+  color: var(--accent);
+  border-radius: 999px;
+  padding: 2px 9px;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.toast-action:hover {
+  background: var(--accent);
+  color: #0b1018;
+}
 
 #drop-overlay {
   position: fixed;
@@ -819,6 +872,8 @@ body.stage-mode #welcome-card {
   border-bottom: 1px solid var(--surface-border);
   max-height: 92px;
   overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
 }
 .bookmarks-bar.hidden { display: none; }
 .bm-chip {
