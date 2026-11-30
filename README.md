@@ -27,13 +27,17 @@ Instead of screen-capturing multi-megabyte e-ink frames, Slate reads the Scribe'
 
 ## Gallery
 
-| Classic Chalkboard (`G`) | Archival Paper (`W`) |
+### On Your Kindle Scribe (Native E-Ink Canvas App)
+
+| Kindle Scribe Colorsoft (Ruled, Color Ink, `⋯` Menu) | Kindle Scribe B&W (Graph, `K/B/Y/R/G` Zoom Slots, Lasso Move) |
 |---|---|
-| ![Chalkboard Green theme](docs/screenshots/theme-chalkboard.png) | ![Warm Paper theme](docs/screenshots/theme-paper.png) |
+| ![Kindle Scribe Colorsoft native Slate app](docs/screenshots/kindle-scribe-colorsoft.png) | ![Kindle Scribe B&W native Slate app](docs/screenshots/kindle-scribe-bw.png) |
 
-### Zero-Chrome Audience Stage (`/stage` for Zoom & OBS)
+### On Your Laptop & Zoom (Presenter Studio & Themes)
 
-![Zero-chrome Audience Stage view](docs/screenshots/stage-broadcast.png)
+| Chalkboard + Chalkified Slide + Bookmarks Drawer | Warm Paper + Graph Ruling + Offline LaTeX |
+|---|---|
+| ![Chalkboard Green theme with chalkified Beamer slide and bookmarks](docs/screenshots/theme-chalkboard.png) | ![Warm Paper theme with graph ruling and LaTeX](docs/screenshots/theme-paper.png) |
 
 ---
 
