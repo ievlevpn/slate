@@ -15,6 +15,7 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+from .image_utils import decode_png_rgb as _decode_png_rgb
 from .model import BoardState
 from .storage import SessionStore
 
@@ -103,100 +104,6 @@ def _parse_jpeg_size(data: bytes) -> tuple[int, int] | None:
             return w, h
         i += seg_len
     return None
-
-
-def _decode_png_rgb(data: bytes, bg_rgb: tuple[float, float, float]) -> tuple[int, int, bytes] | None:
-    """Decode standard 8-bit non-interlaced PNG (RGB, RGBA, Gray, Gray+A) into packed RGB bytes."""
-    if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
-        return None
-    i = 8
-    w = h = bit_depth = color_type = interlace = 0
-    idat_parts: list[bytes] = []
-    while i + 8 <= len(data):
-        length, ctype = struct.unpack("!I4s", data[i : i + 8])
-        chunk = data[i + 8 : i + 8 + length]
-        i += 12 + length
-        if ctype == b"IHDR" and len(chunk) >= 13:
-            w, h, bit_depth, color_type, _, _, interlace = struct.unpack("!IIBBBBB", chunk[:13])
-        elif ctype == b"IDAT":
-            idat_parts.append(chunk)
-        elif ctype == b"IEND":
-            break
-    if w <= 0 or h <= 0 or bit_depth != 8 or interlace != 0 or color_type not in (0, 2, 4, 6):
-        return None
-
-    bpp = {0: 1, 2: 3, 4: 2, 6: 4}[color_type]
-    stride = w * bpp
-    try:
-        raw = zlib.decompress(b"".join(idat_parts))
-    except zlib.error:
-        return None
-    if len(raw) < h * (stride + 1):
-        return None
-
-    prev = bytearray(stride)
-    out = bytearray(w * h * 3)
-    bg_r = int(round(bg_rgb[0] * 255))
-    bg_g = int(round(bg_rgb[1] * 255))
-    bg_b = int(round(bg_rgb[2] * 255))
-
-    pos = 0
-    out_pos = 0
-    for _ in range(h):
-        ftype = raw[pos]
-        pos += 1
-        row = bytearray(raw[pos : pos + stride])
-        pos += stride
-        if ftype == 1:  # Sub
-            for x in range(bpp, stride):
-                row[x] = (row[x] + row[x - bpp]) & 0xFF
-        elif ftype == 2:  # Up
-            for x in range(stride):
-                row[x] = (row[x] + prev[x]) & 0xFF
-        elif ftype == 3:  # Average
-            for x in range(stride):
-                a = row[x - bpp] if x >= bpp else 0
-                row[x] = (row[x] + ((a + prev[x]) >> 1)) & 0xFF
-        elif ftype == 4:  # Paeth
-            for x in range(stride):
-                a = row[x - bpp] if x >= bpp else 0
-                b = prev[x]
-                c = prev[x - bpp] if x >= bpp else 0
-                p = a + b - c
-                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
-                row[x] = (row[x] + pr) & 0xFF
-        prev = row
-
-        if color_type == 2:
-            out[out_pos : out_pos + w * 3] = row
-            out_pos += w * 3
-        elif color_type == 6:
-            for x in range(0, stride, 4):
-                a = row[x + 3]
-                if a == 255:
-                    out[out_pos] = row[x]
-                    out[out_pos + 1] = row[x + 1]
-                    out[out_pos + 2] = row[x + 2]
-                else:
-                    inv = 255 - a
-                    out[out_pos] = (row[x] * a + bg_r * inv) // 255
-                    out[out_pos + 1] = (row[x + 1] * a + bg_g * inv) // 255
-                    out[out_pos + 2] = (row[x + 2] * a + bg_b * inv) // 255
-                out_pos += 3
-        elif color_type == 0:
-            for g in row:
-                out[out_pos] = out[out_pos + 1] = out[out_pos + 2] = g
-                out_pos += 3
-        elif color_type == 4:
-            for x in range(0, stride, 2):
-                g, a = row[x], row[x + 1]
-                inv = 255 - a
-                out[out_pos] = (g * a + bg_r * inv) // 255
-                out[out_pos + 1] = (g * a + bg_g * inv) // 255
-                out[out_pos + 2] = (g * a + bg_b * inv) // 255
-                out_pos += 3
-    return w, h, bytes(out)
 
 
 def _stroke_width_pt(stroke: dict[str, Any], min_dim: float) -> float:

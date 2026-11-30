@@ -17,9 +17,12 @@ sys.path.insert(0, str(ROOT / "server"))
 import slate_server as ss  # noqa: E402
 
 
-def pack_hello(w: int, h: int, max_p: int, name: str, shadow: bool = True) -> bytes:
+def pack_hello(
+    w: int, h: int, max_p: int, name: str, shadow: bool = True, color: bool = False
+) -> bytes:
     nb = name.encode("utf-8")
-    return struct.pack("<4sBBHHHH", b"SLTE", 1, 1 if shadow else 0, w, h, max_p, len(nb)) + nb
+    flags = (1 if shadow else 0) | (2 if color else 0)
+    return struct.pack("<4sBBHHHH", b"SLTE", 1, flags, w, h, max_p, len(nb)) + nb
 
 
 def pack_pen(mtype: int, x: float, y: float, p: float, flags: int = 0, t_ms: int = 1) -> bytes:
@@ -246,6 +249,113 @@ class LiveServerTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 hw.close()
                 await hw.wait_closed()
+
+    async def test_kindle_backdrop_snap_and_lasso_move(self) -> None:
+        import shutil
+        import tempfile
+        import zlib
+        from slate.pdf_import import render_pdf_to_pngs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = ss.SlateServer(
+                tcp_host="127.0.0.1",
+                tcp_port=0,
+                http_host="127.0.0.1",
+                http_port=0,
+                data_dir=Path(tmp),
+                persist=True,
+                verbose=False,
+            )
+            await srv.start()
+            try:
+                # Create a real 1x1 PNG slide asset if mutool isn't used, or a simple RGB PNG via zlib
+                def make_tiny_png(w: int = 8, h: int = 6) -> bytes:
+                    raw = b"".join(b"\x00" + bytes([20, 120, 220]) * w for _ in range(h))
+
+                    def chunk(ctype: bytes, data: bytes) -> bytes:
+                        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+                        return struct.pack("!I4s", len(data), ctype) + data + struct.pack("!I", crc)
+
+                    ihdr = struct.pack("!IIBBBBB", w, h, 8, 2, 0, 0, 0)
+                    return (
+                        b"\x89PNG\r\n\x1a\n"
+                        + chunk(b"IHDR", ihdr)
+                        + chunk(b"IDAT", zlib.compress(raw))
+                        + chunk(b"IEND", b"")
+                    )
+
+                assert srv.store is not None
+                asset = srv.store.save_asset(make_tiny_png(), "png")
+                srv.board.set_page_backdrop(f"/api/assets/{asset}")
+
+                dev_r, dev_w = await asyncio.open_connection("127.0.0.1", srv.tcp_port)
+                try:
+                    # Connect color native Kindle -> must receive SYNC_PAGE then SYNC_BACKDROP (RGB)
+                    dev_w.write(pack_hello(1986, 2544, 4095, "Scribe Colorsoft", shadow=False, color=True))
+                    await dev_w.drain()
+
+                    h1 = await asyncio.wait_for(dev_r.readexactly(5), timeout=2.0)
+                    t1, l1 = struct.unpack("<BI", h1)
+                    self.assertEqual(t1, ss.MSG_SYNC_PAGE)
+                    await asyncio.wait_for(dev_r.readexactly(l1), timeout=2.0)
+
+                    h2 = await asyncio.wait_for(dev_r.readexactly(5), timeout=2.0)
+                    t2, l2 = struct.unpack("<BI", h2)
+                    self.assertEqual(t2, ss.MSG_SYNC_BACKDROP)
+                    self.assertGreater(l2, 5)
+                    bpayload = await asyncio.wait_for(dev_r.readexactly(l2), timeout=2.0)
+                    bw, bh, ch = struct.unpack("<HHB", bpayload[:5])
+                    self.assertEqual((bw, bh, ch), (8, 6, 3))
+                    raw_px = zlib.decompress(bpayload[5:])
+                    self.assertEqual(len(raw_px), 8 * 6 * 3)
+
+                    # Draw 1 stroke, then send SNAP_STROKE (0x24) -> replaces last stroke!
+                    dev_w.write(pack_pen(ss.MSG_PEN_DOWN, 0.1, 0.2, 0.7, 0, 10))
+                    dev_w.write(pack_pen(ss.MSG_PEN_MOVE, 0.5, 0.22, 0.7, 0, 20))
+                    dev_w.write(pack_pen(ss.MSG_PEN_UP, 0.5, 0.22, 0.0, 0, 30))
+                    snap_pts = [(0.1, 0.2, 0.7), (0.5, 0.2, 0.7)]
+                    snap_frame = bytearray(struct.pack("<BH", ss.MSG_SNAP_STROKE, len(snap_pts)))
+                    for nx, ny, np in snap_pts:
+                        snap_frame.extend(struct.pack("<HHH", int(nx * 65535), int(ny * 65535), int(np * 65535)))
+                    dev_w.write(bytes(snap_frame))
+
+                    # Send MOVE_STROKES (0x25): shift stroke #0 by (+0.2, +0.1)
+                    move_frame = struct.pack(
+                        "<BhhHH",
+                        ss.MSG_MOVE_STROKES,
+                        int(round(0.2 * 32767)),
+                        int(round(0.1 * 32767)),
+                        1,
+                        0,
+                    )
+                    dev_w.write(move_frame)
+                    # Follow with a page_new so we can synchronize & verify 0-length backdrop clear!
+                    dev_w.write(struct.pack("<B", ss.MSG_CTRL_PAGE_NEW))
+                    await dev_w.drain()
+
+                    # Read SYNC_PAGE + empty SYNC_BACKDROP for the new blank page
+                    h3 = await asyncio.wait_for(dev_r.readexactly(5), timeout=2.0)
+                    t3, l3 = struct.unpack("<BI", h3)
+                    self.assertEqual(t3, ss.MSG_SYNC_PAGE)
+                    await asyncio.wait_for(dev_r.readexactly(l3), timeout=2.0)
+
+                    h4 = await asyncio.wait_for(dev_r.readexactly(5), timeout=2.0)
+                    t4, l4 = struct.unpack("<BI", h4)
+                    self.assertEqual(t4, ss.MSG_SYNC_BACKDROP)
+                    self.assertEqual(l4, 0)  # Cleared backdrop on blank page!
+
+                    # Verify page 0 stroke was snapped AND moved by (+0.2, +0.1)!
+                    st = srv.board.pages[0].strokes[0]
+                    self.assertTrue(st.get("snapped"))
+                    self.assertAlmostEqual(st["points"][0][0], 0.3, places=2)
+                    self.assertAlmostEqual(st["points"][0][1], 0.3, places=2)
+                    self.assertAlmostEqual(st["points"][1][0], 0.7, places=2)
+                    self.assertAlmostEqual(st["points"][1][1], 0.3, places=2)
+                finally:
+                    dev_w.close()
+                    await dev_w.wait_closed()
+            finally:
+                await srv.stop()
 
     async def test_cpp_simulator_end_to_end(self) -> None:
         sim_bin = ROOT / "kindle" / "slate-sim"

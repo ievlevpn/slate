@@ -69,7 +69,7 @@ bool pollInbound(int fd, std::vector<uint8_t>& rxBuf, std::vector<InboundCmd>& o
         size_t off = 0;
         while (off < rxBuf.size()) {
             const uint8_t t = rxBuf[off];
-            if (t == 0x30) {  // SYNC_PAGE: 1B type + 4B LE length + payload
+            if (t == 0x30 || t == 0x31) {  // SYNC_PAGE / SYNC_BACKDROP: 1B type + 4B LE length + payload
                 if (off + 5 > rxBuf.size()) break;
                 const uint32_t plen = static_cast<uint32_t>(rxBuf[off + 1]) |
                                       (static_cast<uint32_t>(rxBuf[off + 2]) << 8) |

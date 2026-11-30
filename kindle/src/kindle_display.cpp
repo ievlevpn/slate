@@ -75,7 +75,8 @@ KindleDisplay::KindleDisplay() {
     h_ = DisplayHeight(dpy_, scr);
     win_ = XCreateSimpleWindow(dpy_, RootWindow(dpy_, scr), 0, 0, w_, h_, 0, 0, WhitePixel(dpy_, scr));
 
-    XStoreName(dpy_, win_, "L:A_N:application_PC:N_ID:org.slate.kindle_O:U");
+    // Allow all orientations (U/R/L/D) so turning the Scribe sideways or tapping Rotate works natively!
+    XStoreName(dpy_, win_, "L:A_N:application_PC:N_ID:org.slate.kindle_O:URLD");
     XSelectInput(dpy_, win_,
                  ExposureMask | StructureNotifyMask | ButtonPressMask | ButtonReleaseMask | KeyPressMask);
     XMapWindow(dpy_, win_);

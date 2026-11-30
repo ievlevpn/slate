@@ -25,11 +25,36 @@ constexpr Glyph kGlyphs[] = {
     {'8', {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}},
     {'9', {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}},
     {'/', {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10}},
+    {':', {0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00}},
+    {'%', {0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03}},
+    {'-', {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00}},
+    {'.', {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C}},
+    {'A', {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},
     {'B', {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}},
+    {'C', {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}},
+    {'D', {0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C}},
+    {'E', {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}},
+    {'F', {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10}},
     {'G', {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F}},
+    {'H', {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},
+    {'I', {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}},
+    {'J', {0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C}},
     {'K', {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11}},
+    {'L', {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F}},
+    {'M', {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11}},
+    {'N', {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}},
+    {'O', {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}},
+    {'P', {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10}},
+    {'Q', {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D}},
     {'R', {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}},
+    {'S', {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E}},
+    {'T', {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}},
+    {'U', {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}},
+    {'V', {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04}},
+    {'W', {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11}},
+    {'X', {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}},
     {'Y', {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}},
+    {'Z', {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}},
 };
 
 const uint8_t* findGlyph(char c) {
@@ -104,6 +129,50 @@ void CanvasGfx::strokeRect(Rect r, RGB c, int t) {
     fillRect({r.x, r.y + r.h - t, r.w, t}, c);
     fillRect({r.x, r.y, t, r.h}, c);
     fillRect({r.x + r.w - t, r.y, t, r.h}, c);
+}
+
+void CanvasGfx::strokeDashedRect(Rect r, RGB c, int t, int dashLen, int gapLen) {
+    if (r.empty() || dashLen <= 0) return;
+    const int step = dashLen + std::max(1, gapLen);
+    for (int x = r.x; x < r.x + r.w; x += step) {
+        const int dw = std::min(dashLen, r.x + r.w - x);
+        fillRect({x, r.y, dw, t}, c);
+        fillRect({x, r.y + r.h - t, dw, t}, c);
+    }
+    for (int y = r.y; y < r.y + r.h; y += step) {
+        const int dh = std::min(dashLen, r.y + r.h - y);
+        fillRect({r.x, y, t, dh}, c);
+        fillRect({r.x + r.w - t, y, t, dh}, c);
+    }
+}
+
+void CanvasGfx::blitRgbFit(Rect dst, const uint8_t* srcRgb, int srcW, int srcH) {
+    if (!srcRgb || srcW <= 0 || srcH <= 0 || dst.empty()) return;
+    const double scale = std::min(static_cast<double>(dst.w) / srcW, static_cast<double>(dst.h) / srcH);
+    const int dw = std::max(1, static_cast<int>(srcW * scale + 0.5));
+    const int dh = std::max(1, static_cast<int>(srcH * scale + 0.5));
+    const int ox = dst.x + (dst.w - dw) / 2;
+    const int oy = dst.y + (dst.h - dh) / 2;
+    const Rect clip = Rect{ox, oy, dw, dh}.clipped(w_, h_);
+    if (clip.empty()) return;
+
+    std::vector<int> xMap(static_cast<size_t>(clip.w));
+    for (int i = 0; i < clip.w; ++i) {
+        const int dx = (clip.x + i) - ox;
+        xMap[static_cast<size_t>(i)] = std::clamp(static_cast<int>((static_cast<int64_t>(dx) * srcW) / dw), 0, srcW - 1) * 3;
+    }
+    for (int y = clip.y; y < clip.y + clip.h; ++y) {
+        const int dy = y - oy;
+        const int sy = std::clamp(static_cast<int>((static_cast<int64_t>(dy) * srcH) / dh), 0, srcH - 1);
+        const uint8_t* srow = srcRgb + static_cast<size_t>(sy) * srcW * 3;
+        uint8_t* drow = buf_.data() + (static_cast<size_t>(y) * w_ + clip.x) * 3;
+        for (int i = 0; i < clip.w; ++i) {
+            const int sx3 = xMap[static_cast<size_t>(i)];
+            drow[i * 3 + 0] = srow[sx3 + 0];
+            drow[i * 3 + 1] = srow[sx3 + 1];
+            drow[i * 3 + 2] = srow[sx3 + 2];
+        }
+    }
 }
 
 void CanvasGfx::fillRoundRect(Rect r, int radius, RGB c) {
@@ -290,6 +359,31 @@ void CanvasGfx::drawIcon(Rect r, IconKind kind, RGB fg, RGB bg) {
             line(-4, 4, -1, 1, 2.3f, bg);
             line(-5, 5, 0, 0, 0.95f, fg);
             line(-3, 5, 1, 1, 0.95f, fg);
+            break;
+        }
+        case IconKind::Lasso: {
+            // Dashed selection loop + knot tail
+            const int pts[8][2] = {
+                {-6, -2}, {-4, -6}, {1, -7}, {6, -4},
+                {7, 1},   {3, 4},   {-2, 4}, {-6, 2},
+            };
+            for (int i = 0; i < 8; i += 2) {
+                line(pts[i][0], pts[i][1], pts[(i + 1) % 8][0], pts[(i + 1) % 8][1], 1.1f, fg);
+            }
+            // Loop knot & tail
+            fillCircle(cx - 2 * u, cy + 5 * u, std::max(2, u * 3 / 2), fg);
+            line(-2, 5, -5, 8, 1.0f, fg);
+            break;
+        }
+        case IconKind::More: {
+            // Three crisp horizontal dots (...)
+            for (int dx : {-5, 0, 5}) fillCircle(cx + dx * u, cy, std::max(2, u * 3 / 2), fg);
+            break;
+        }
+        case IconKind::Expand: {
+            // Down chevron (expand hidden toolbar)
+            line(-5, -2, 0, 3, 1.25f, fg);
+            line(0, 3, 5, -2, 1.25f, fg);
             break;
         }
         case IconKind::TemplateBlank: {

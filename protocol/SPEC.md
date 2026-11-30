@@ -11,7 +11,7 @@ Sent immediately by the Kindle (or simulator) after connecting:
 |---:|---:|---|---|
 | 0 | 4 | `char[4]` | Magic `"SLTE"` (`0x53 0x4C 0x54 0x45`) |
 | 4 | 1 | `u8` | Protocol version (`1`) |
-| 5 | 1 | `u8` | Flags (`bit 0`: shadow mode) |
+| 5 | 1 | `u8` | Flags (`bit 0`: shadow mode, `bit 1`: color e-ink panel) |
 | 6 | 2 | `u16` | Logical canvas width in px (after rotation) |
 | 8 | 2 | `u16` | Logical canvas height in px (after rotation) |
 | 10 | 2 | `u16` | Maximum pressure value (e.g. `4095`; `0` = binary pressure) |
@@ -85,6 +85,18 @@ Why normalized `u16` coordinates?
 - `0x23` — `SET_TEMPLATE`
   - `u8 template_id`: `0` = blank, `1` = ruled, `2` = dots, `3` = graph
 
+### Geometric Snap Frame (Kindle → Server, variable length)
+
+- `0x24` — `SNAP_STROKE`
+  - `u16 point_count`
+  - `point_count × (u16 nx, u16 ny, u16 np)`: replaces the most recently committed stroke with snapped geometry (line, arrow, rectangle, or circle)
+
+### Lasso Move Frame (Kindle → Server, variable length)
+
+- `0x25` — `MOVE_STROKES`
+  - `i16 dx_q`, `i16 dy_q`: normalized shift scaled by `32767` (`-1.0 .. +1.0`)
+  - `u16 count`, followed by `count × u16` stroke indices on the current page
+
 ### Page Hydration Frame (Server → Kindle, variable length)
 
 - `0x30` — `SYNC_PAGE`
@@ -93,7 +105,15 @@ Why normalized `u16` coordinates?
     - `u16 page_index`, `u16 page_count`, `u8 template_id`, `u8 tool_id`, `u8 color_idx`, `u8 width_10x`, `u16 stroke_count`
     - For each stroke: `u8 tool_id`, `u8 color_idx`, `u8 width_10x`, `u16 point_count`, followed by `point_count × (u16 nx, u16 ny, u16 np)`.
 
-> Control (`0x10`–`0x15`), `SET_TOOL` (`0x20`), `SET_TEMPLATE` (`0x23`), and `SYNC_PAGE` (`0x30`) frames are sent back over the same TCP socket to keep the native Kindle app 100% synchronized across multi-week lecture series.
+### Slide / Image Backdrop Frame (Server → Kindle, variable length)
+
+- `0x31` — `SYNC_BACKDROP`
+  - `u32 payload_len`: `0` clears the backdrop; otherwise `5 + len(zlib_pixels)` (max 4 MB)
+  - Payload (when `payload_len > 0`):
+    - `u16 width`, `u16 height`, `u8 channels` (`1` = 8-bit grayscale for B&W Scribe, `3` = 24-bit RGB for Colorsoft)
+    - `zlib`-compressed packed pixel bytes (`width × height × channels`)
+
+> Control (`0x10`–`0x15`), `SET_TOOL` (`0x20`), `SET_TEMPLATE` (`0x23`), `SYNC_PAGE` (`0x30`), and `SYNC_BACKDROP` (`0x31`) frames are sent back over the same TCP socket to keep the native Kindle app 100% synchronized across multi-week lecture series and PDF slide decks.
 
 ## 3. Transport Notes
 

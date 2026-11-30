@@ -279,7 +279,7 @@ class BoardState:
         }
 
     def set_device_connected(
-        self, name: str, width: int, height: int, max_pressure: int, shadow: bool
+        self, name: str, width: int, height: int, max_pressure: int, shadow: bool, color: bool = True
     ) -> dict[str, Any]:
         self.device = {
             "connected": True,
@@ -288,6 +288,7 @@ class BoardState:
             "height": max(1, height),
             "maxPressure": max_pressure,
             "shadow": shadow,
+            "color": bool(color),
             "events": 0,
             "battery": self.device.get("battery"),
             "charging": bool(self.device.get("charging", False)),
@@ -481,6 +482,43 @@ class BoardState:
                     }
                 ]
         return []
+
+    def snap_last_stroke(self, new_points: list[list[float]]) -> list[dict[str, Any]]:
+        """Replace the most recently completed stroke on the current page (Kindle hold-to-snap)."""
+        if self.active_stroke is not None:
+            self._finish_stroke()
+        if not self.page.strokes:
+            return []
+        return self.snap_stroke(int(self.page.strokes[-1]["id"]), new_points)
+
+    def move_strokes(self, indices: list[int], dx: float, dy: float) -> list[dict[str, Any]]:
+        """Translate selected strokes on the current page by normalized (dx, dy) with undo support."""
+        if self.active_stroke is not None:
+            self._finish_stroke()
+        if not indices or (abs(dx) < 1e-6 and abs(dy) < 1e-6):
+            return []
+        dx = max(-1.0, min(1.0, float(dx)))
+        dy = max(-1.0, min(1.0, float(dy)))
+        valid = {i for i in indices if 0 <= i < len(self.page.strokes)}
+        if not valid:
+            return []
+        before = list(self.page.strokes)
+        after = list(self.page.strokes)
+        for i in valid:
+            s = dict(after[i])
+            s["points"] = [
+                [
+                    round(max(0.0, min(1.0, float(p[0]) + dx)), 5),
+                    round(max(0.0, min(1.0, float(p[1]) + dy)), 5),
+                    p[2] if len(p) > 2 else 0.65,
+                ]
+                for p in (s.get("points") or [])
+            ]
+            after[i] = s
+        self.page.strokes = after
+        self._push_undo({"op": "replace_page_strokes", "before": before, "after": list(after)})
+        self._touch()
+        return [self._page_event()]
 
     def handle_pen(
         self,

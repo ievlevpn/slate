@@ -76,8 +76,22 @@ function closePopovers(except = null) {
   }
 }
 
+const toolMemory = {
+  pen: { color: 0, width: 2.8 },
+  highlighter: { color: 2, width: 2.8 },
+  marker: { color: 1, width: 4.4 },
+  pencil: { color: 0, width: 1.9 },
+};
+
+function rememberTool(t) {
+  if (t && toolMemory[t.tool]) {
+    toolMemory[t.tool] = { color: t.color, width: t.width };
+  }
+}
+
 function updateUI() {
   const { view, tool, device } = store;
+  rememberTool(tool);
   document.body.dataset.theme = view.theme;
 
   sessionTitleEl.textContent = store.session?.title || "Slate";
@@ -291,10 +305,22 @@ for (const ev of ["snapshot", "status", "device", "tool", "view", "history", "pa
 
 // Toolbar actions
 document.querySelectorAll("[data-tool]").forEach(btn => {
-  btn.addEventListener("click", () => store.send({ type: "set_tool", tool: btn.dataset.tool }));
+  btn.addEventListener("click", () => {
+    const nextTool = btn.dataset.tool;
+    const mem = toolMemory[nextTool];
+    if (mem) {
+      store.send({ type: "set_tool", tool: nextTool, color: mem.color, width: mem.width });
+    } else {
+      store.send({ type: "set_tool", tool: nextTool });
+    }
+  });
 });
 document.querySelectorAll(".wdot").forEach(btn => {
-  btn.addEventListener("click", () => store.send({ type: "set_tool", width: parseFloat(btn.dataset.width) }));
+  btn.addEventListener("click", () => {
+    const w = parseFloat(btn.dataset.width);
+    if (toolMemory[store.tool.tool]) toolMemory[store.tool.tool].width = w;
+    store.send({ type: "set_tool", width: w });
+  });
 });
 
 btnUndo.addEventListener("click", () => store.send({ type: "undo" }));

@@ -28,11 +28,16 @@ MSG_SET_TOOL = 0x20       # +3 bytes: <BBB (tool_id, color_idx, width_10x)
 MSG_SET_CANVAS = 0x21     # +4 bytes: <HH  (width, height)
 MSG_DEVICE_STATUS = 0x22  # +3 bytes: <BbB (battery_pct 0..100 or 255, rssi_dbm, flags)
 MSG_SET_TEMPLATE = 0x23   # +1 byte:  <B   (0=blank, 1=ruled, 2=dots, 3=graph)
+MSG_SNAP_STROKE = 0x24    # +2 byte count + count * <HHH (Kindle -> Server hold-to-snap)
+MSG_MOVE_STROKES = 0x25   # +<hhH + count * <H (Kindle -> Server lasso move)
 MSG_SYNC_PAGE = 0x30      # +4 byte len + full current page strokes (Server -> Kindle)
+MSG_SYNC_BACKDROP = 0x31  # +4 byte len + compressed slide backdrop (Server -> Kindle)
 
 FLAG_ERASER = 0x01
 FLAG_BUTTON = 0x02
 FLAG_CHARGING = 0x01
+FLAG_HELLO_SHADOW = 0x01
+FLAG_HELLO_COLOR = 0x02
 
 TOOL_NAMES = {0: "pen", 1: "highlighter", 2: "eraser", 3: "marker", 4: "pencil"}
 TOOL_IDS = {v: k for k, v in TOOL_NAMES.items()}
@@ -124,3 +129,21 @@ def pack_sync_page_frame(
             p_val = pt[2] if len(pt) > 2 else 0.65
             payload.extend(struct.pack("<HHH", _norm_u16(pt[0]), _norm_u16(pt[1]), _norm_u16(p_val)))
     return struct.pack("<BI", MSG_SYNC_PAGE, len(payload)) + bytes(payload)
+
+
+def pack_sync_backdrop_frame(
+    width: int = 0, height: int = 0, channels: int = 0, compressed: bytes = b""
+) -> bytes:
+    """Pack a compressed slide backdrop (or empty 0-length clear) for Server -> Kindle."""
+    if not compressed or width <= 0 or height <= 0 or channels not in (1, 3):
+        return struct.pack("<BI", MSG_SYNC_BACKDROP, 0)
+    payload = struct.pack("<HHB", width, height, channels) + compressed
+    return struct.pack("<BI", MSG_SYNC_BACKDROP, len(payload)) + payload
+
+
+def unpack_snap_points(data: bytes) -> list[list[float]]:
+    pts: list[list[float]] = []
+    for off in range(0, len(data) - 5, 6):
+        ux, uy, up = struct.unpack_from("<HHH", data, off)
+        pts.append([ux / 65535.0, uy / 65535.0, up / 65535.0])
+    return pts

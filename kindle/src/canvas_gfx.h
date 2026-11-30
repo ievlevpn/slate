@@ -70,6 +70,7 @@ enum class IconKind {
     Pencil,
     Highlighter,
     Eraser,
+    Lasso,
     TemplateBlank,
     TemplateRuled,
     TemplateDots,
@@ -80,6 +81,8 @@ enum class IconKind {
     PagePrev,
     PageNext,
     PageNew,
+    More,
+    Expand,
     Refresh,
     Close,
 };
@@ -98,10 +101,14 @@ public:
     void fillRect(Rect r, RGB c);
     void fillRectBlend(Rect r, RGB c, uint8_t alpha);
     void strokeRect(Rect r, RGB c, int thickness = 2);
+    void strokeDashedRect(Rect r, RGB c, int thickness = 3, int dashLen = 14, int gapLen = 10);
     void fillRoundRect(Rect r, int radius, RGB c);
     void strokeRoundRect(Rect r, int radius, RGB c, int thickness = 2);
     void fillCircle(int cx, int cy, int r, RGB c, uint8_t alpha = 255);
     void strokeCircle(int cx, int cy, int r, RGB c, int thickness = 2);
+
+    // Aspect-preserving (contain) blit of an RGB24 slide backdrop into `dst`
+    void blitRgbFit(Rect dst, const uint8_t* srcRgb, int srcW, int srcH);
 
     // Draws a smooth thick round-cap segment and returns its bounding box.
     Rect drawSegment(int x0, int y0, int x1, int y1, float radius, RGB c, uint8_t alpha = 255);

@@ -30,12 +30,17 @@ enum class MsgType : uint8_t {
     SetCanvas = 0x21,
     DeviceStatus = 0x22,
     SetTemplate = 0x23,
+    SnapStroke = 0x24,
+    MoveStrokes = 0x25,
     SyncPage = 0x30,
+    SyncBackdrop = 0x31,
 };
 
 constexpr uint8_t kFlagEraser = 0x01;
 constexpr uint8_t kFlagButton = 0x02;
 constexpr uint8_t kFlagCharging = 0x01;
+constexpr uint8_t kFlagHelloShadow = 0x01;
+constexpr uint8_t kFlagHelloColor = 0x02;
 
 namespace wire {
 
@@ -56,7 +61,8 @@ inline uint16_t normU16(double unit) {
 }
 
 inline std::vector<uint8_t> encodeHello(uint16_t width, uint16_t height, uint16_t maxPressure,
-                                        bool shadowMode, const std::string& deviceName) {
+                                        bool shadowMode, const std::string& deviceName,
+                                        bool colorPanel = false) {
     std::string name = deviceName.substr(0, 128);
     std::vector<uint8_t> buf;
     buf.reserve(14 + name.size());
@@ -65,7 +71,10 @@ inline std::vector<uint8_t> encodeHello(uint16_t width, uint16_t height, uint16_
     buf.push_back('T');
     buf.push_back('E');
     buf.push_back(kProtoVersion);
-    buf.push_back(shadowMode ? 0x01 : 0x00);
+    uint8_t flags = 0;
+    if (shadowMode) flags |= kFlagHelloShadow;
+    if (colorPanel) flags |= kFlagHelloColor;
+    buf.push_back(flags);
     putU16(buf, width);
     putU16(buf, height);
     putU16(buf, maxPressure);
@@ -126,6 +135,35 @@ inline std::vector<uint8_t> encodeDeviceStatus(int batteryPct, int rssiDbm, bool
 
 inline std::vector<uint8_t> encodeSetTemplate(uint8_t templateId) {
     return {static_cast<uint8_t>(MsgType::SetTemplate), templateId};
+}
+
+template <typename PtT>
+inline std::vector<uint8_t> encodeSnapStroke(const std::vector<PtT>& pts) {
+    const uint16_t cnt = static_cast<uint16_t>(std::min<size_t>(pts.size(), 4096));
+    std::vector<uint8_t> buf;
+    buf.reserve(3 + static_cast<size_t>(cnt) * 6);
+    buf.push_back(static_cast<uint8_t>(MsgType::SnapStroke));
+    putU16(buf, cnt);
+    for (uint16_t i = 0; i < cnt; ++i) {
+        putU16(buf, normU16(pts[i].nx));
+        putU16(buf, normU16(pts[i].ny));
+        putU16(buf, normU16(pts[i].p));
+    }
+    return buf;
+}
+
+inline std::vector<uint8_t> encodeMoveStrokes(float dx, float dy, const std::vector<uint16_t>& indices) {
+    const int16_t qx = static_cast<int16_t>(std::clamp(static_cast<int>(dx * 32767.0f), -32767, 32767));
+    const int16_t qy = static_cast<int16_t>(std::clamp(static_cast<int>(dy * 32767.0f), -32767, 32767));
+    const uint16_t cnt = static_cast<uint16_t>(std::min<size_t>(indices.size(), 4096));
+    std::vector<uint8_t> buf;
+    buf.reserve(7 + static_cast<size_t>(cnt) * 2);
+    buf.push_back(static_cast<uint8_t>(MsgType::MoveStrokes));
+    putU16(buf, static_cast<uint16_t>(qx));
+    putU16(buf, static_cast<uint16_t>(qy));
+    putU16(buf, cnt);
+    for (uint16_t i = 0; i < cnt; ++i) putU16(buf, indices[i]);
+    return buf;
 }
 
 }  // namespace wire

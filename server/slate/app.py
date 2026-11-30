@@ -7,17 +7,21 @@ import json
 import mimetypes
 import re
 import socket
+import struct
 import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote
 
+from .image_utils import encode_backdrop_for_kindle
 from .model import BoardState
 from .pdf_export import export_board_to_pdf
 from .pdf_import import render_pdf_to_pngs
 from .protocol import (
     FLAG_BUTTON,
     FLAG_ERASER,
+    FLAG_HELLO_COLOR,
+    FLAG_HELLO_SHADOW,
     MAGIC,
     MSG_CTRL_CLEAR,
     MSG_CTRL_PAGE_NEW,
@@ -27,6 +31,7 @@ from .protocol import (
     MSG_CTRL_REDO,
     MSG_CTRL_UNDO,
     MSG_DEVICE_STATUS,
+    MSG_MOVE_STROKES,
     MSG_PEN_DOWN,
     MSG_PEN_LEAVE,
     MSG_PEN_MOVE,
@@ -35,14 +40,17 @@ from .protocol import (
     MSG_SET_CANVAS,
     MSG_SET_TEMPLATE,
     MSG_SET_TOOL,
+    MSG_SNAP_STROKE,
     PROTO_VERSION,
     TEMPLATE_NAMES,
+    pack_sync_backdrop_frame,
     pack_sync_page_frame,
     pack_template_frame,
     pack_tool_frame,
     unpack_canvas_payload,
     unpack_hello_header,
     unpack_pen_payload,
+    unpack_snap_points,
     unpack_status_payload,
     unpack_tool_payload,
 )
@@ -87,6 +95,8 @@ class SlateServer:
         self._tcp_server: asyncio.AbstractServer | None = None
         self._http_server: asyncio.AbstractServer | None = None
         self._active_device_writer: asyncio.StreamWriter | None = None
+        self._last_synced_backdrop: str | None = None
+        self._backdrop_cache: dict[tuple[str, bool], bytes] = {}
         self._save_task: asyncio.Task[None] | None = None
 
     def _log(self, msg: str) -> None:
@@ -197,12 +207,14 @@ class SlateServer:
                 return
             name_bytes = await reader.readexactly(name_len) if name_len else b""
             name = name_bytes.decode("utf-8", errors="replace")
-            shadow = bool(flags & 0x01)
+            shadow = bool(flags & FLAG_HELLO_SHADOW)
+            color_panel = bool(flags & FLAG_HELLO_COLOR)
+            self._last_synced_backdrop = None
             self._log(
                 f"Device connected: {name!r} ({width}x{height}, p_max={max_p}, "
-                f"{'shadow' if shadow else 'standalone'}) from {peer}"
+                f"{'shadow' if shadow else 'standalone'}, {'color' if color_panel else 'bw'}) from {peer}"
             )
-            ev = self.board.set_device_connected(name, width, height, max_p, shadow)
+            ev = self.board.set_device_connected(name, width, height, max_p, shadow, color=color_panel)
             await self.broadcast([ev])
             if not shadow:
                 await self._sync_page_to_device()
@@ -231,6 +243,24 @@ class SlateServer:
                     raw = await reader.readexactly(1)
                     tpl = TEMPLATE_NAMES.get(raw[0], "blank")
                     await self.broadcast([self.board.update_view({"template": tpl})])
+                elif msg_type == MSG_SNAP_STROKE:
+                    cnt_raw = await reader.readexactly(2)
+                    (pt_count,) = struct.unpack("<H", cnt_raw)
+                    if pt_count > 4096:
+                        break
+                    pts_raw = await reader.readexactly(pt_count * 6)
+                    pts = unpack_snap_points(pts_raw)
+                    await self.broadcast(self.board.snap_last_stroke(pts))
+                elif msg_type == MSG_MOVE_STROKES:
+                    head = await reader.readexactly(6)
+                    dx_q, dy_q, cnt = struct.unpack("<hhH", head)
+                    if cnt > 4096:
+                        break
+                    idx_raw = await reader.readexactly(cnt * 2)
+                    indices = list(struct.unpack(f"<{cnt}H", idx_raw)) if cnt else []
+                    await self.broadcast(
+                        self.board.move_strokes(indices, dx_q / 32767.0, dy_q / 32767.0)
+                    )
                 elif msg_type == MSG_CTRL_UNDO:
                     await self.broadcast(self.board.undo())
                     if not shadow:
@@ -464,6 +494,7 @@ class SlateServer:
             asset_name = self.store.save_asset(body, ext)
             url = f"/api/assets/{asset_name}"
             await self.broadcast(self.board.set_page_backdrop(url))
+            await self._sync_backdrop_to_device()
             await self._send_json(writer, 200, {"ok": True, "url": url})
             return
 
@@ -621,6 +652,40 @@ class SlateServer:
         except (ConnectionError, OSError):
             pass
 
+    async def _sync_backdrop_to_device(self) -> None:
+        if self._active_device_writer is None or self.board.device.get("shadow"):
+            return
+        url = self.board.page.backdrop
+        if url == self._last_synced_backdrop:
+            return
+        if not url or not url.startswith("/api/assets/") or self.store is None:
+            self._last_synced_backdrop = None
+            await self._send_to_device(pack_sync_backdrop_frame())
+            return
+
+        asset_name = url[len("/api/assets/") :]
+        want_color = bool(self.board.device.get("color", False))
+        cache_key = (asset_name, want_color)
+        frame = self._backdrop_cache.get(cache_key)
+        if frame is None:
+            res = self.store.read_asset(asset_name)
+            if res is None:
+                self._last_synced_backdrop = None
+                await self._send_to_device(pack_sync_backdrop_frame())
+                return
+            img_bytes, _ = res
+            loop = asyncio.get_running_loop()
+            encoded = await loop.run_in_executor(None, encode_backdrop_for_kindle, img_bytes, want_color)
+            if encoded is None:
+                return
+            bw, bh, ch, zdata = encoded
+            frame = pack_sync_backdrop_frame(bw, bh, ch, zdata)
+            if len(self._backdrop_cache) >= 24:
+                self._backdrop_cache.pop(next(iter(self._backdrop_cache)))
+            self._backdrop_cache[cache_key] = frame
+        self._last_synced_backdrop = url
+        await self._send_to_device(frame)
+
     async def _sync_page_to_device(self) -> None:
         if self._active_device_writer is None or self.board.device.get("shadow"):
             return
@@ -634,6 +699,7 @@ class SlateServer:
             strokes=self.board.page.strokes,
         )
         await self._send_to_device(frame)
+        await self._sync_backdrop_to_device()
 
     async def _handle_ws_command(self, raw: str) -> None:
         try:
@@ -688,6 +754,7 @@ class SlateServer:
             await self._sync_page_to_device()
         elif kind == "clear_backdrop":
             await self.broadcast(self.board.set_page_backdrop(None))
+            await self._sync_backdrop_to_device()
         elif kind == "snap_stroke":
             sid = int(cmd.get("id", 0))
             pts = cmd.get("points") or []

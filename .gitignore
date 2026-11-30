@@ -2,6 +2,7 @@
 kindle/slate-sim
 kindle/slate-kindle
 kindle/test-pen-decoder
+kindle/test-kindle-features
 kindle/*.o
 kindle/build/
 
