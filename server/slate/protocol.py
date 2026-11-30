@@ -28,6 +28,7 @@ MSG_SET_TOOL = 0x20       # +3 bytes: <BBB (tool_id, color_idx, width_10x)
 MSG_SET_CANVAS = 0x21     # +4 bytes: <HH  (width, height)
 MSG_DEVICE_STATUS = 0x22  # +3 bytes: <BbB (battery_pct 0..100 or 255, rssi_dbm, flags)
 MSG_SET_TEMPLATE = 0x23   # +1 byte:  <B   (0=blank, 1=ruled, 2=dots, 3=graph)
+MSG_SYNC_PAGE = 0x30      # +4 byte len + full current page strokes (Server -> Kindle)
 
 FLAG_ERASER = 0x01
 FLAG_BUTTON = 0x02
@@ -73,3 +74,53 @@ def pack_tool_frame(tool: str, color: int, width: float) -> bytes:
 
 def pack_template_frame(template: str) -> bytes:
     return struct.pack("<BB", MSG_SET_TEMPLATE, TEMPLATE_IDS.get(template, 0))
+
+
+def _norm_u16(v: float) -> int:
+    return max(0, min(65535, int(round(max(0.0, min(1.0, float(v))) * 65535))))
+
+
+def pack_sync_page_frame(
+    page_index: int,
+    page_count: int,
+    template: str,
+    tool: str,
+    color: int,
+    width: float,
+    strokes: list[dict],
+) -> bytes:
+    """Pack current page state & strokes for Server -> Kindle hydration."""
+    capped_strokes = strokes[:4000]
+    w10 = max(5, min(250, int(round(width * 10))))
+    payload = bytearray(
+        struct.pack(
+            "<HHBBBBH",
+            max(0, min(65535, page_index)),
+            max(1, min(65535, page_count)),
+            TEMPLATE_IDS.get(template, 0),
+            TOOL_IDS.get(tool, 0),
+            max(0, min(4, int(color))),
+            w10,
+            len(capped_strokes),
+        )
+    )
+    for s in capped_strokes:
+        pts = s.get("points") or []
+        if len(pts) > 6000:
+            # Downsample extreme single strokes gently if ever needed
+            step = max(1, len(pts) // 6000)
+            pts = pts[::step]
+        sw10 = max(5, min(250, int(round(float(s.get("width", 2.8)) * 10))))
+        payload.extend(
+            struct.pack(
+                "<BBBH",
+                TOOL_IDS.get(s.get("tool", "pen"), 0),
+                max(0, min(4, int(s.get("color", 0)))),
+                sw10,
+                len(pts),
+            )
+        )
+        for pt in pts:
+            p_val = pt[2] if len(pt) > 2 else 0.65
+            payload.extend(struct.pack("<HHH", _norm_u16(pt[0]), _norm_u16(pt[1]), _norm_u16(p_val)))
+    return struct.pack("<BI", MSG_SYNC_PAGE, len(payload)) + bytes(payload)

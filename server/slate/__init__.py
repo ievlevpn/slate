@@ -21,7 +21,9 @@ from .protocol import (
     MSG_PEN_NEAR,
     MSG_PEN_UP,
     MSG_SET_CANVAS,
+    MSG_SET_TEMPLATE,
     MSG_SET_TOOL,
+    MSG_SYNC_PAGE,
     PROTO_VERSION,
 )
 from .storage import SessionStore
@@ -47,6 +49,8 @@ __all__ = [
     "MSG_CTRL_PING",
     "MSG_SET_TOOL",
     "MSG_SET_CANVAS",
+    "MSG_SET_TEMPLATE",
+    "MSG_SYNC_PAGE",
     "MSG_DEVICE_STATUS",
     "FLAG_ERASER",
     "FLAG_BUTTON",

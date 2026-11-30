@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import mimetypes
+import re
 import socket
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 from .model import BoardState
+from .pdf_export import export_board_to_pdf
 from .pdf_import import render_pdf_to_pngs
 from .protocol import (
     FLAG_BUTTON,
@@ -35,6 +37,7 @@ from .protocol import (
     MSG_SET_TOOL,
     PROTO_VERSION,
     TEMPLATE_NAMES,
+    pack_sync_page_frame,
     pack_template_frame,
     pack_tool_frame,
     unpack_canvas_payload,
@@ -201,6 +204,8 @@ class SlateServer:
             )
             ev = self.board.set_device_connected(name, width, height, max_p, shadow)
             await self.broadcast([ev])
+            if not shadow:
+                await self._sync_page_to_device()
 
             while True:
                 type_byte = await reader.readexactly(1)
@@ -228,16 +233,28 @@ class SlateServer:
                     await self.broadcast([self.board.update_view({"template": tpl})])
                 elif msg_type == MSG_CTRL_UNDO:
                     await self.broadcast(self.board.undo())
+                    if not shadow:
+                        await self._sync_page_to_device()
                 elif msg_type == MSG_CTRL_REDO:
                     await self.broadcast(self.board.redo())
+                    if not shadow:
+                        await self._sync_page_to_device()
                 elif msg_type == MSG_CTRL_CLEAR:
                     await self.broadcast(self.board.clear_page())
+                    if not shadow:
+                        await self._sync_page_to_device()
                 elif msg_type == MSG_CTRL_PAGE_NEXT:
                     await self.broadcast(self.board.page_next())
+                    if not shadow:
+                        await self._sync_page_to_device()
                 elif msg_type == MSG_CTRL_PAGE_PREV:
                     await self.broadcast(self.board.page_prev())
+                    if not shadow:
+                        await self._sync_page_to_device()
                 elif msg_type == MSG_CTRL_PAGE_NEW:
                     await self.broadcast(self.board.page_new())
+                    if not shadow:
+                        await self._sync_page_to_device()
                 elif msg_type == MSG_CTRL_PING:
                     pass
                 else:
@@ -266,8 +283,13 @@ class SlateServer:
             parts = req_line.decode("latin1").strip().split(" ")
             if len(parts) < 2:
                 return
-            method, raw_path = parts[0], parts[1].split("?", 1)[0]
+            method, target = parts[0], parts[1]
+            if "?" in target:
+                raw_path, query_str = target.split("?", 1)
+            else:
+                raw_path, query_str = target, ""
             path = unquote(raw_path)
+            query = parse_qs(query_str)
 
             headers: dict[str, str] = {}
             while True:
@@ -291,7 +313,7 @@ class SlateServer:
             if content_len > 0:
                 body = await asyncio.wait_for(reader.readexactly(content_len), timeout=30.0)
 
-            await self._route_http(writer, method, path, headers, body)
+            await self._route_http(writer, method, path, query, headers, body)
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, OSError):
             pass
         finally:
@@ -307,6 +329,7 @@ class SlateServer:
         writer: asyncio.StreamWriter,
         method: str,
         path: str,
+        query: dict[str, list[str]],
         headers: dict[str, str],
         body: bytes,
     ) -> None:
@@ -352,6 +375,7 @@ class SlateServer:
             self.board.view = view_copy
             self._save_now()
             await self.broadcast([self.board.snapshot()])
+            await self._sync_page_to_device()
             await self._send_json(writer, 200, {"ok": True, "id": new_id, "title": title})
             return
 
@@ -369,6 +393,7 @@ class SlateServer:
                     return
                 self.board.load_from_storage(saved)
                 await self.broadcast([self.board.snapshot()])
+                await self._sync_page_to_device()
                 await self._send_json(writer, 200, {"ok": True, "id": sid})
                 return
 
@@ -409,8 +434,22 @@ class SlateServer:
                         self.board.device = dev_copy
                         self._save_now()
                     await self.broadcast([self.board.snapshot()])
+                    await self._sync_page_to_device()
                 await self._send_json(writer, 200, {"ok": True})
                 return
+
+        # REST API: Direct vector PDF export (active theme or ?theme=paper print-friendly)
+        if path == "/api/export/pdf" and method in ("GET", "HEAD"):
+            theme_param = (query.get("theme") or [""])[0]
+            theme_override = theme_param if theme_param in ("slate", "chalkboard", "midnight", "paper") else None
+            pdf_bytes = export_board_to_pdf(self.board, store=self.store, theme_override=theme_override)
+            safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "-", self.board.title).strip("-") or "slate-lecture"
+            suffix = "-paper" if theme_override == "paper" else ""
+            disp = f'attachment; filename="{safe_name}{suffix}.pdf"'
+            await self._send_http(
+                writer, 200, "application/pdf", pdf_bytes, head_only=head_only, extra_headers={"Content-Disposition": disp}
+            )
+            return
 
         # REST API: Slide image upload & PDF deck import
         if path == "/api/upload-slide" and method == "POST":
@@ -443,6 +482,7 @@ class SlateServer:
                 return
             urls = [f"/api/assets/{self.store.save_asset(p, 'png')}" for p in pngs]
             await self.broadcast(self.board.import_slide_pages(urls))
+            await self._sync_page_to_device()
             await self._send_json(writer, 200, {"ok": True, "pages": len(urls), "urls": urls})
             return
 
@@ -515,6 +555,7 @@ class SlateServer:
         body: bytes,
         head_only: bool = False,
         cache: str = "no-store",
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         reason = {
             200: "OK",
@@ -523,11 +564,13 @@ class SlateServer:
             405: "Method Not Allowed",
             413: "Payload Too Large",
         }.get(status, "OK")
+        extra = "".join(f"{k}: {v}\r\n" for k, v in (extra_headers or {}).items())
         resp = (
             f"HTTP/1.1 {status} {reason}\r\n"
             f"Content-Type: {content_type}\r\n"
             f"Content-Length: {len(body)}\r\n"
             f"Cache-Control: {cache}\r\n"
+            f"{extra}"
             f"Connection: close\r\n\r\n"
         ).encode("ascii")
         writer.write(resp)
@@ -578,6 +621,20 @@ class SlateServer:
         except (ConnectionError, OSError):
             pass
 
+    async def _sync_page_to_device(self) -> None:
+        if self._active_device_writer is None or self.board.device.get("shadow"):
+            return
+        frame = pack_sync_page_frame(
+            page_index=self.board.current_index,
+            page_count=len(self.board.pages),
+            template=self.board.view.get("template", "blank"),
+            tool=self.board.tool,
+            color=self.board.color,
+            width=self.board.width,
+            strokes=self.board.page.strokes,
+        )
+        await self._send_to_device(frame)
+
     async def _handle_ws_command(self, raw: str) -> None:
         try:
             cmd = json.loads(raw)
@@ -602,36 +659,40 @@ class SlateServer:
                 await self._send_to_device(pack_template_frame(self.board.view["template"]))
         elif kind == "undo":
             await self.broadcast(self.board.undo())
-            await self._send_to_device(bytes([MSG_CTRL_UNDO]))
+            await self._sync_page_to_device()
         elif kind == "redo":
             await self.broadcast(self.board.redo())
-            await self._send_to_device(bytes([MSG_CTRL_REDO]))
+            await self._sync_page_to_device()
         elif kind == "clear":
             await self.broadcast(self.board.clear_page())
-            await self._send_to_device(bytes([MSG_CTRL_CLEAR]))
+            await self._sync_page_to_device()
         elif kind == "page_next":
             await self.broadcast(self.board.page_next())
-            await self._send_to_device(bytes([MSG_CTRL_PAGE_NEXT]))
+            await self._sync_page_to_device()
         elif kind == "page_prev":
             await self.broadcast(self.board.page_prev())
-            await self._send_to_device(bytes([MSG_CTRL_PAGE_PREV]))
+            await self._sync_page_to_device()
         elif kind == "page_new":
             await self.broadcast(self.board.page_new())
-            await self._send_to_device(bytes([MSG_CTRL_PAGE_NEW]))
+            await self._sync_page_to_device()
         elif kind == "page_goto":
             await self.broadcast(self.board.switch_page(int(cmd.get("index", 0))))
+            await self._sync_page_to_device()
         elif kind == "page_duplicate":
             idx = cmd.get("index")
             await self.broadcast(self.board.duplicate_page(None if idx is None else int(idx)))
+            await self._sync_page_to_device()
         elif kind == "page_delete":
             idx = cmd.get("index")
             await self.broadcast(self.board.delete_page(None if idx is None else int(idx)))
+            await self._sync_page_to_device()
         elif kind == "clear_backdrop":
             await self.broadcast(self.board.set_page_backdrop(None))
         elif kind == "snap_stroke":
             sid = int(cmd.get("id", 0))
             pts = cmd.get("points") or []
             await self.broadcast(self.board.snap_stroke(sid, pts))
+            await self._sync_page_to_device()
         elif kind == "local_pen":
             phase_map = {
                 "near": MSG_PEN_NEAR,
@@ -658,3 +719,5 @@ class SlateServer:
                 count_device_event=False,
             )
             await self.broadcast(events)
+            if mtype == MSG_PEN_UP:
+                await self._sync_page_to_device()

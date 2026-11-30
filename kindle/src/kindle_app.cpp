@@ -249,7 +249,6 @@ public:
 
         client_ = std::make_unique<NetClient>(opts_.net, makeHello());
         client_->start();
-        client_->enqueue(wire::encodeSetTool(tool_, color_, width_));
 
         if (opts_.keepAwake) touchKeepAwake();
         int pwrFd = openPowerKey();
@@ -302,8 +301,6 @@ public:
                 lastConnected = isConn;
                 redrawToolbar(RefreshMode::FastUi);
                 if (isConn) {
-                    client_->enqueue(wire::encodeSetTool(tool_, color_, width_));
-                    client_->enqueue(wire::encodeSetTemplate(templateId_));
                     lastTelMs = 0;
                 }
             }
@@ -687,11 +684,11 @@ private:
             gfx_.drawIcon(b.rect, icon, fg, bg);
         }
 
-        // Page counter ("1/2")
+        // Page counter ("1/2", shrinks smoothly if >= 100 pages)
         char pbuf[24];
         std::snprintf(pbuf, sizeof(pbuf), "%zu/%zu", pageIndex_ + 1, pages_.size());
         const std::string ptxt = pbuf;
-        const int scale = 3;
+        const int scale = (gfx_.measureText(ptxt, 3) <= pageCounterRect_.w - 4) ? 3 : 2;
         const int tw = gfx_.measureText(ptxt, scale);
         const int tx = pageCounterRect_.x + (pageCounterRect_.w - tw) / 2;
         const int ty = pageCounterRect_.y + (pageCounterRect_.h - 7 * scale) / 2;
@@ -753,6 +750,10 @@ private:
     }
 
     void doUndo(bool notifyServer) {
+        if (notifyServer && client_ && client_->connected()) {
+            client_->enqueue(wire::encodeCtrl(MsgType::CtrlUndo));
+            return;
+        }
         if (page().undoStack.empty()) return;
         UndoEntry e = std::move(page().undoStack.back());
         page().undoStack.pop_back();
@@ -774,6 +775,10 @@ private:
     }
 
     void doRedo(bool notifyServer) {
+        if (notifyServer && client_ && client_->connected()) {
+            client_->enqueue(wire::encodeCtrl(MsgType::CtrlRedo));
+            return;
+        }
         if (page().redoStack.empty()) return;
         UndoEntry e = std::move(page().redoStack.back());
         page().redoStack.pop_back();
@@ -794,6 +799,10 @@ private:
     }
 
     void doClear(bool notifyServer) {
+        if (notifyServer && client_ && client_->connected()) {
+            client_->enqueue(wire::encodeCtrl(MsgType::CtrlClear));
+            return;
+        }
         if (!page().strokes.empty()) {
             pushUndoReplace(std::move(page().strokes));
             page().strokes.clear();
@@ -803,6 +812,10 @@ private:
     }
 
     void doPagePrev(bool notifyServer) {
+        if (notifyServer && client_ && client_->connected()) {
+            if (pageIndex_ > 0) client_->enqueue(wire::encodeCtrl(MsgType::CtrlPagePrev));
+            return;
+        }
         if (pageIndex_ > 0) {
             --pageIndex_;
             if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlPagePrev));
@@ -811,6 +824,10 @@ private:
     }
 
     void doPageNext(bool notifyServer) {
+        if (notifyServer && client_ && client_->connected()) {
+            client_->enqueue(wire::encodeCtrl(MsgType::CtrlPageNext));
+            return;
+        }
         if (pageIndex_ + 1 < pages_.size()) {
             ++pageIndex_;
         } else {
@@ -822,6 +839,10 @@ private:
     }
 
     void doPageNew(bool notifyServer) {
+        if (notifyServer && client_ && client_->connected()) {
+            client_->enqueue(wire::encodeCtrl(MsgType::CtrlPageNew));
+            return;
+        }
         pages_.insert(pages_.begin() + static_cast<std::ptrdiff_t>(pageIndex_ + 1), LocalPage{});
         ++pageIndex_;
         if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlPageNew));
@@ -870,6 +891,60 @@ private:
         }
     }
 
+    void applySyncPage(const std::vector<uint8_t>& buf) {
+        if (buf.size() < 10) return;
+        auto readU16 = [&](size_t pos) -> uint16_t {
+            return static_cast<uint16_t>(buf[pos]) | (static_cast<uint16_t>(buf[pos + 1]) << 8);
+        };
+        const uint16_t pageIdx = readU16(0);
+        const uint16_t pageCnt = std::max<uint16_t>(1, readU16(2));
+        const uint8_t tpl = buf[4] % 4;
+        const uint8_t tool = buf[5];
+        const uint8_t color = std::min<uint8_t>(4, buf[6]);
+        const float width = std::clamp(buf[7] / 10.0f, 0.8f, 24.0f);
+        const uint16_t strokeCount = readU16(8);
+
+        std::vector<LocalStroke> hydrated;
+        hydrated.reserve(strokeCount);
+        size_t off = 10;
+        for (uint16_t i = 0; i < strokeCount; ++i) {
+            if (off + 5 > buf.size()) break;
+            LocalStroke s{};
+            s.tool = buf[off];
+            s.color = std::min<uint8_t>(4, buf[off + 1]);
+            s.width = std::clamp(buf[off + 2] / 10.0f, 0.8f, 24.0f);
+            const uint16_t ptCount = readU16(off + 3);
+            off += 5;
+            if (off + static_cast<size_t>(ptCount) * 6 > buf.size()) break;
+            s.pts.reserve(ptCount);
+            for (uint16_t j = 0; j < ptCount; ++j) {
+                const float nx = readU16(off) / 65535.0f;
+                const float ny = readU16(off + 2) / 65535.0f;
+                const float np = readU16(off + 4) / 65535.0f;
+                s.pts.push_back({nx, ny, np});
+                off += 6;
+            }
+            hydrated.push_back(std::move(s));
+        }
+
+        const size_t safeCount = std::max<size_t>(1, std::min<size_t>(pageCnt, 2000));
+        pages_.resize(safeCount);
+        pageIndex_ = std::min<size_t>(pageIdx, pages_.size() - 1);
+        pages_[pageIndex_].strokes = std::move(hydrated);
+        pages_[pageIndex_].undoStack.clear();
+        pages_[pageIndex_].redoStack.clear();
+        activeStroke_ = {};
+        activeStrokeDirty_ = {};
+
+        templateId_ = tpl;
+        tool_ = tool;
+        color_ = color;
+        width_ = width;
+        widthIdx_ = (width_ < 2.3f) ? 0 : (width_ < 3.6f ? 1 : 2);
+        syncWetInkTool();
+        redrawAll(RefreshMode::Quality);
+    }
+
     void handleServerCmd(const InboundCmd& cmd) {
         switch (static_cast<MsgType>(cmd.type)) {
             case MsgType::SetTool:
@@ -883,6 +958,9 @@ private:
             case MsgType::SetTemplate:
                 templateId_ = cmd.a % 4;
                 redrawAll(RefreshMode::Quality);
+                break;
+            case MsgType::SyncPage:
+                applySyncPage(cmd.payload);
                 break;
             case MsgType::CtrlUndo: doUndo(false); break;
             case MsgType::CtrlRedo: doRedo(false); break;

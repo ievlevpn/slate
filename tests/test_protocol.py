@@ -171,12 +171,11 @@ class LiveServerTests(unittest.IsolatedAsyncioTestCase):
                     tool_ev = await ws_recv_json(ws_r)
                     self.assertEqual(tool_ev["tool"]["tool"], "marker")
 
-                    # Verify Kindle TCP socket received the reverse UNDO (1B) + SET_TOOL (4B) frames
-                    echo = await asyncio.wait_for(dev_r.readexactly(5), timeout=2.0)
-                    self.assertEqual(echo[0], ss.MSG_CTRL_UNDO)
-                    self.assertEqual(echo[1], ss.MSG_SET_TOOL)
-                    self.assertEqual(echo[2], 3)  # marker tool_id=3
-                    self.assertEqual(echo[3], 2)  # color 2
+                    # Verify shadow Kindle TCP socket received the reverse SET_TOOL (4B) frame
+                    echo = await asyncio.wait_for(dev_r.readexactly(4), timeout=2.0)
+                    self.assertEqual(echo[0], ss.MSG_SET_TOOL)
+                    self.assertEqual(echo[1], 3)  # marker tool_id=3
+                    self.assertEqual(echo[2], 2)  # color 2
                 finally:
                     ws2_w.close()
                     await ws2_w.wait_closed()
@@ -186,6 +185,67 @@ class LiveServerTests(unittest.IsolatedAsyncioTestCase):
         finally:
             ws_w.close()
             await ws_w.wait_closed()
+
+    async def test_native_sync_page_hydration_and_pdf_endpoint(self) -> None:
+        # Pre-populate a 2-page lecture (as if resuming last week's session)
+        b = self.server.board
+        b.title = "Analysis Week 4"
+        b.update_view({"template": "ruled", "theme": "chalkboard"})
+        b.set_tool("pen", 1, 2.8)
+        b.handle_pen(ss.MSG_PEN_DOWN, 0.1, 0.2, 0.7, 0, 10)
+        b.handle_pen(ss.MSG_PEN_MOVE, 0.5, 0.2, 0.8, 0, 20)
+        b.handle_pen(ss.MSG_PEN_UP, 0.5, 0.2, 0.0, 0, 30)
+        b.page_new()
+        b.set_tool("highlighter", 2, 2.8)
+        b.handle_pen(ss.MSG_PEN_DOWN, 0.2, 0.5, 0.6, 0, 40)
+        b.handle_pen(ss.MSG_PEN_MOVE, 0.8, 0.5, 0.6, 0, 50)
+        b.handle_pen(ss.MSG_PEN_UP, 0.8, 0.5, 0.0, 0, 60)
+
+        async def read_sync_page(reader: asyncio.StreamReader) -> tuple[int, int, int, int, int, int, int]:
+            head = await asyncio.wait_for(reader.readexactly(5), timeout=2.0)
+            mtype, plen = struct.unpack("<BI", head)
+            self.assertEqual(mtype, ss.MSG_SYNC_PAGE)
+            payload = await asyncio.wait_for(reader.readexactly(plen), timeout=2.0)
+            return struct.unpack("<HHBBBBH", payload[:10])
+
+        # Connect native (shadow=False) Kindle -> must immediately receive SYNC_PAGE for page 2/2
+        dev_r, dev_w = await asyncio.open_connection("127.0.0.1", self.server.tcp_port)
+        try:
+            dev_w.write(pack_hello(1986, 2544, 4095, "Kindle Scribe Native", shadow=False))
+            await dev_w.drain()
+
+            pidx, pcnt, tpl, tool, color, w10, scnt = await read_sync_page(dev_r)
+            self.assertEqual((pidx, pcnt, tpl, tool, color, scnt), (1, 2, 1, 1, 2, 1))
+            self.assertEqual(w10, 28)
+
+            # Kindle taps PagePrev -> server replies with SYNC_PAGE for page 1/2 (1 stroke)
+            dev_w.write(struct.pack("<B", ss.MSG_CTRL_PAGE_PREV))
+            await dev_w.drain()
+            pidx2, pcnt2, _, _, _, _, scnt2 = await read_sync_page(dev_r)
+            self.assertEqual((pidx2, pcnt2, scnt2), (0, 2, 1))
+        finally:
+            dev_w.close()
+            await dev_w.wait_closed()
+
+        # Verify GET /api/export/pdf and ?theme=paper return valid downloadable PDFs
+        for url, expected_name in [
+            ("/api/export/pdf", "Analysis-Week-4.pdf"),
+            ("/api/export/pdf?theme=paper", "Analysis-Week-4-paper.pdf"),
+        ]:
+            hr, hw = await asyncio.open_connection("127.0.0.1", self.server.http_port)
+            try:
+                hw.write(f"GET {url} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode("ascii"))
+                await hw.drain()
+                raw = await asyncio.wait_for(hr.read(), timeout=3.0)
+                hdr, _, body = raw.partition(b"\r\n\r\n")
+                self.assertIn(b"200 OK", hdr)
+                self.assertIn(b"application/pdf", hdr)
+                self.assertIn(expected_name.encode("ascii"), hdr)
+                self.assertTrue(body.startswith(b"%PDF-1.4"))
+                self.assertTrue(body.rstrip().endswith(b"%%EOF"))
+            finally:
+                hw.close()
+                await hw.wait_closed()
 
     async def test_cpp_simulator_end_to_end(self) -> None:
         sim_bin = ROOT / "kindle" / "slate-sim"

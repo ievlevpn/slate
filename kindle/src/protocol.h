@@ -30,6 +30,7 @@ enum class MsgType : uint8_t {
     SetCanvas = 0x21,
     DeviceStatus = 0x22,
     SetTemplate = 0x23,
+    SyncPage = 0x30,
 };
 
 constexpr uint8_t kFlagEraser = 0x01;

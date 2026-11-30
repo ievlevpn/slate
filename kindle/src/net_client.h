@@ -19,6 +19,7 @@ struct InboundCmd {
     uint8_t a = 0;
     uint8_t b = 0;
     uint8_t c = 0;
+    std::vector<uint8_t> payload;
 };
 
 struct NetConfig {

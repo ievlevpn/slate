@@ -1,7 +1,7 @@
 // Presenter Studio UI controller: toolbar, thumbnails, sessions, settings, slides & shortcuts.
 
 import { BoardView } from "./board_view.js";
-import { downloadCurrentPng, downloadCurrentSvg, exportDeckPdf } from "./exporter.js";
+import { downloadCurrentPng, downloadCurrentSvg } from "./exporter.js";
 import {
   drawStroke,
   getTheme,
@@ -390,6 +390,17 @@ for (const side of ["top", "bottom", "left", "right"]) {
 }
 
 // Export actions
+function downloadLecturePdf(themeOverride = "") {
+  const qs = new URLSearchParams();
+  if (themeOverride) qs.set("theme", themeOverride);
+  qs.set("t", String(Date.now()));
+  const a = document.createElement("a");
+  a.href = `/api/export/pdf?${qs.toString()}`;
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
 document.getElementById("act-export-png").addEventListener("click", () => {
   closePopovers();
   downloadCurrentPng(store, board);
@@ -400,10 +411,15 @@ document.getElementById("act-export-svg").addEventListener("click", () => {
   downloadCurrentSvg(store, board.boardW, board.boardH);
   showToast("Downloaded vector SVG");
 });
-document.getElementById("act-export-pdf").addEventListener("click", async () => {
+document.getElementById("act-export-pdf").addEventListener("click", () => {
   closePopovers();
-  showToast("Preparing multi-page PDF…");
-  await exportDeckPdf(store);
+  downloadLecturePdf();
+  showToast("Downloading vector PDF…");
+});
+document.getElementById("act-export-pdf-paper").addEventListener("click", () => {
+  closePopovers();
+  downloadLecturePdf("paper");
+  showToast("Downloading print-friendly PDF…");
 });
 
 // Presentation mode (single-window hide chrome)

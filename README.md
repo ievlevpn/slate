@@ -20,7 +20,7 @@ Instead of screen-capturing multi-megabyte e-ink frames, Slate reads the Scribe'
   - **Write + Hold side button** → Instant **Highlighter** stroke layered beneath your ink.
   - **Hover + Quick double-click** → **Undo** without touching your keyboard.
   - **Flip to rubber end** → **Eraser** (Stroke or Precision mode).
-- **PDF Slide Decks & Auto-Saved Lecture Notes:** Drag & drop any PDF (e.g. Beamer or Keynote slides) onto the browser to annotate page-by-page, insert blank proof pages between slides, auto-save sessions under `~/.slate/sessions/`, and export the full deck to **Multi-Page PDF**, **variable-width SVG**, or **HiDPI PNG**.
+- **PDF Slide Decks, Multi-Week Lecture Resume & Direct Vector PDF Export:** Drag & drop any PDF (e.g. Beamer or Keynote slides) onto the browser to annotate page-by-page, insert blank proof pages between slides, and auto-save sessions under `~/.slate/sessions/`. Resuming a previous lecture automatically **hydrates saved pages, page count, template, and strokes directly onto your Kindle Scribe's e-ink screen** so you can continue a multi-week course right where you left off. Export the entire deck with one click to a **native vector PDF** (in your active dark blackboard theme OR **Print-Friendly Paper** mode), **variable-width SVG**, or **HiDPI PNG**.
 - **Strictly On-Demand & Battery-Safe:** Zero background daemons on your Kindle. Pressing **`X`** on the Kindle, pressing the **physical power button**, or hitting **`Ctrl+C`** on your laptop exits immediately; automatic disconnect (`20 s`) and inactivity (`20 min`) timeouts guarantee Slate never drains your battery.
 
 ---

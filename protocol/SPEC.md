@@ -85,7 +85,15 @@ Why normalized `u16` coordinates?
 - `0x23` — `SET_TEMPLATE`
   - `u8 template_id`: `0` = blank, `1` = ruled, `2` = dots, `3` = graph
 
-> Control (`0x10`–`0x15`), `SET_TOOL` (`0x20`), and `SET_TEMPLATE` (`0x23`) frames are **bi-directional**: the laptop server echoes browser UI changes back over the same TCP socket to keep the native Kindle app in sync.
+### Page Hydration Frame (Server → Kindle, variable length)
+
+- `0x30` — `SYNC_PAGE`
+  - `u32 payload_len`: byte length of the following payload (max 4 MB)
+  - Payload:
+    - `u16 page_index`, `u16 page_count`, `u8 template_id`, `u8 tool_id`, `u8 color_idx`, `u8 width_10x`, `u16 stroke_count`
+    - For each stroke: `u8 tool_id`, `u8 color_idx`, `u8 width_10x`, `u16 point_count`, followed by `point_count × (u16 nx, u16 ny, u16 np)`.
+
+> Control (`0x10`–`0x15`), `SET_TOOL` (`0x20`), `SET_TEMPLATE` (`0x23`), and `SYNC_PAGE` (`0x30`) frames are sent back over the same TCP socket to keep the native Kindle app 100% synchronized across multi-week lecture series.
 
 ## 3. Transport Notes
 

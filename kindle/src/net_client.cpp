@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 
 namespace slate {
 
@@ -58,7 +59,7 @@ bool pollInbound(int fd, std::vector<uint8_t>& rxBuf, std::vector<InboundCmd>& o
     if (::poll(&pfd, 1, 0) <= 0) return true;
     if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return false;
     if (pfd.revents & POLLIN) {
-        uint8_t tmp[256];
+        uint8_t tmp[4096];
         for (;;) {
             ssize_t n = ::recv(fd, tmp, sizeof(tmp), MSG_DONTWAIT);
             if (n == 0) return false;
@@ -68,6 +69,22 @@ bool pollInbound(int fd, std::vector<uint8_t>& rxBuf, std::vector<InboundCmd>& o
         size_t off = 0;
         while (off < rxBuf.size()) {
             const uint8_t t = rxBuf[off];
+            if (t == 0x30) {  // SYNC_PAGE: 1B type + 4B LE length + payload
+                if (off + 5 > rxBuf.size()) break;
+                const uint32_t plen = static_cast<uint32_t>(rxBuf[off + 1]) |
+                                      (static_cast<uint32_t>(rxBuf[off + 2]) << 8) |
+                                      (static_cast<uint32_t>(rxBuf[off + 3]) << 16) |
+                                      (static_cast<uint32_t>(rxBuf[off + 4]) << 24);
+                if (plen > 4u * 1024u * 1024u) return false;
+                if (off + 5 + static_cast<size_t>(plen) > rxBuf.size()) break;
+                InboundCmd cmd{};
+                cmd.type = t;
+                cmd.payload.assign(rxBuf.begin() + static_cast<std::ptrdiff_t>(off + 5),
+                                   rxBuf.begin() + static_cast<std::ptrdiff_t>(off + 5 + plen));
+                outCmds.push_back(std::move(cmd));
+                off += 5 + static_cast<size_t>(plen);
+                continue;
+            }
             size_t need = 1;
             if (t == 0x20) need = 4;       // SET_TOOL
             else if (t == 0x23) need = 2;  // SET_TEMPLATE
@@ -77,7 +94,7 @@ bool pollInbound(int fd, std::vector<uint8_t>& rxBuf, std::vector<InboundCmd>& o
             if (need >= 2) cmd.a = rxBuf[off + 1];
             if (need >= 3) cmd.b = rxBuf[off + 2];
             if (need >= 4) cmd.c = rxBuf[off + 3];
-            outCmds.push_back(cmd);
+            outCmds.push_back(std::move(cmd));
             off += need;
         }
         if (off > 0) rxBuf.erase(rxBuf.begin(), rxBuf.begin() + static_cast<std::ptrdiff_t>(off));
@@ -396,7 +413,9 @@ void NetClient::run() {
                     if (!freshCmds.empty()) {
                         {
                             std::lock_guard<std::mutex> lk(mu_);
-                            inbound_.insert(inbound_.end(), freshCmds.begin(), freshCmds.end());
+                            inbound_.insert(inbound_.end(),
+                                            std::make_move_iterator(freshCmds.begin()),
+                                            std::make_move_iterator(freshCmds.end()));
                         }
                         notifyUi();
                     }
