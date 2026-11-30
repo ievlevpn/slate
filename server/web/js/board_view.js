@@ -9,7 +9,7 @@ import {
   recognizeShape,
   renderPageBackground,
 } from "./ink_engine.js";
-import { renderTexToSvg } from "./tex_svg.js";
+import { onMathJaxReady, renderTexToSvg } from "./tex_svg.js";
 
 export class BoardView {
   constructor(store, opts = {}) {
@@ -52,6 +52,10 @@ export class BoardView {
 
     this._bindEvents();
     this._bindStore();
+    onMathJaxReady(() => {
+      this._texCache.clear();
+      this.renderBackgrounds();
+    });
     this.resize();
     requestAnimationFrame((t) => this._renderFx(t));
   }
@@ -124,7 +128,8 @@ export class BoardView {
   _getTexImage(tex, colorHex) {
     const key = `${colorHex}|${tex}`;
     if (this._texCache.has(key)) return this._texCache.get(key);
-    const { svg } = renderTexToSvg(tex, colorHex, 52);
+    const { svg, ready } = renderTexToSvg(tex, colorHex, 26);
+    if (!ready || !svg) return null;
     const img = new Image();
     img.onload = () => this.renderBackgrounds();
     img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
@@ -145,12 +150,18 @@ export class BoardView {
         img = this._getBackdropImage(ly.src);
       }
       if (img && img.complete && img.naturalWidth > 0) {
-        const x = (ly.x || 0) * this.boardW;
-        const y = (ly.y || 0) * this.boardH;
-        const w = (ly.w || 0.35) * this.boardW;
-        const h = (ly.h || 0.2) * this.boardH;
+        const bx = (ly.x || 0) * this.boardW;
+        const by = (ly.y || 0) * this.boardH;
+        const bw = (ly.w || 0.35) * this.boardW;
+        const bh = (ly.h || 0.2) * this.boardH;
+        // Always preserve exact natural aspect ratio so equations & screenshots are NEVER squashed!
+        const scale = Math.min(bw / img.naturalWidth, bh / img.naturalHeight);
+        const dw = img.naturalWidth * scale;
+        const dh = img.naturalHeight * scale;
+        const dx = bx + (bw - dw) * 0.5;
+        const dy = by + (bh - dh) * 0.5;
         ctx.save();
-        ctx.drawImage(img, x, y, w, h);
+        ctx.drawImage(img, dx, dy, dw, dh);
         ctx.restore();
       }
     }

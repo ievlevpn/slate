@@ -608,8 +608,10 @@ function updateLatexPreview() {
   }
   const pal = getTheme(store.view.theme).palette;
   const col = pal[(store.tool.color || 0) % pal.length];
-  const { svg } = renderTexToSvg(tex, col, 36);
-  latexPreview.innerHTML = svg;
+  const { svg, ready } = renderTexToSvg(tex, col, 18);
+  latexPreview.innerHTML = ready && svg
+    ? svg
+    : '<span style="color:var(--muted);font-size:12px">Loading TeX engine…</span>';
 }
 
 function openLatexModal(initialTex = "") {
@@ -625,7 +627,7 @@ async function commitLatexLayer() {
   const tex = (latexInput?.value || "").trim();
   if (!tex) return;
   try {
-    const { blob, width, height } = await renderTexToPngBlob(tex, "#ffffff", 64);
+    const { blob, width, height } = await renderTexToPngBlob(tex, "#ffffff", 28);
     const res = await store.uploadLayer(blob, "equation.png");
     if (!res.ok) {
       showToast("Equation upload failed");

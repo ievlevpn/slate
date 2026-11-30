@@ -592,7 +592,9 @@ class SlateServer:
             "/stage.html": "stage.html",
         }
         rel = rel_map.get(path)
-        if rel is None and (path.startswith("/js/") or path.startswith("/styles/")):
+        if rel is None and (
+            path.startswith("/js/") or path.startswith("/styles/") or path.startswith("/vendor/")
+        ):
             rel = path.lstrip("/")
 
         if rel:
@@ -605,12 +607,14 @@ class SlateServer:
                     mime = "text/css; charset=utf-8"
                 elif candidate.suffix == ".html":
                     mime = "text/html; charset=utf-8"
+                cache_hdr = "public, max-age=86400" if path.startswith("/vendor/") else "no-store"
                 await self._send_http(
                     writer,
                     200,
                     mime or "application/octet-stream",
                     candidate.read_bytes(),
                     head_only=head_only,
+                    cache=cache_hdr,
                 )
                 return
 

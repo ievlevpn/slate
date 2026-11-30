@@ -160,7 +160,7 @@ make -C kindle kindle
 
 ## License & Acknowledgments
 
-Licensed under **GPL-3.0-or-later** — see [LICENSE](LICENSE).
+Licensed under **GPL-3.0-or-later** — see [LICENSE](LICENSE). Includes [FBInk](https://github.com/NiLuJe/FBInk) (GPL-3.0-or-later) for Kindle e-ink waveform refresh and [MathJax v3](https://www.mathjax.org/) (`tex-svg.js`, Apache-2.0) for offline TeX typesetting.
 
 - Uses [FBInk](https://github.com/NiLuJe/FBInk) by NiLuJe (GPL-3.0-or-later) for fast e-ink partial refreshes and Kindle Scribe Colorsoft framebuffer support.
 - Kindle Scribe `WetInkHandler` and `PenDecoder` architecture adapted from [zotero-for-kindle](https://github.com/ievlevpn/zotero-for-kindle).

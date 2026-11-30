@@ -284,6 +284,14 @@
 </div>
 <input id="file-input" type="file" accept="image/*,application/pdf" />
 
+<script>
+window.MathJax = {
+  tex: { inlineMath: [['$', '$']], displayMath: [['$$', '$$']] },
+  svg: { fontCache: 'none' },
+  startup: { typeset: false }
+};
+</script>
+<script defer src="/vendor/tex-svg.js"></script>
 <script type="module" src="/js/presenter_ui.js"></script>
 </body>
 </html>

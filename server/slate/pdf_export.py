@@ -347,14 +347,18 @@ def export_board_to_pdf(
             limg = get_image_xobj(src, do_chalkify=False, latex_tint=tint)
             if limg is None:
                 continue
-            oid, _, _ = limg
-            lx = float(ly.get("x", 0.15)) * page_w
-            lw = float(ly.get("w", 0.40)) * page_w
-            lh = float(ly.get("h", 0.20)) * page_h
-            ly_pdf = page_h - (float(ly.get("y", 0.15)) * page_h + lh)
+            oid, iw, ih = limg
+            bx = float(ly.get("x", 0.15)) * page_w
+            bw = float(ly.get("w", 0.40)) * page_w
+            bh = float(ly.get("h", 0.20)) * page_h
+            by_top = float(ly.get("y", 0.15)) * page_h
+            sc = min(bw / max(1, iw), bh / max(1, ih))
+            dw, dh = iw * sc, ih * sc
+            lx = bx + (bw - dw) * 0.5
+            ly_pdf = page_h - (by_top + (bh - dh) * 0.5 + dh)
             im_name = f"/ImL{li}"
             xobj_entries.append(f"{im_name} {oid} 0 R")
-            ops.append(f"q {lw:.2f} 0 0 {lh:.2f} {lx:.2f} {ly_pdf:.2f} cm {im_name} Do Q")
+            ops.append(f"q {dw:.2f} 0 0 {dh:.2f} {lx:.2f} {ly_pdf:.2f} cm {im_name} Do Q")
 
         # Layered strokes: Pass 1 highlighters beneath ink, Pass 2 pen/marker/pencil on top
         ordered = [s for s in page.strokes if s.get("tool") == "highlighter"] + [
