@@ -330,8 +330,8 @@ body.stage-mode .hud {
   transform: translateX(-50%);
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 6px 9px;
+  gap: 5px;
+  padding: 7px 12px;
   border-radius: 16px;
   z-index: 25;
   max-width: calc(100vw - 24px);
@@ -344,7 +344,7 @@ body.presentation #toolbar {
   width: 1px;
   height: 22px;
   background: var(--surface-border);
-  margin: 0 4px;
+  margin: 0 6px;
   flex-shrink: 0;
 }
 
@@ -353,8 +353,8 @@ button.tb {
   border: none;
   background: transparent;
   color: var(--text);
-  height: 32px;
-  min-width: 32px;
+  height: 34px;
+  min-width: 34px;
   padding: 0 8px;
   border-radius: 9px;
   font: inherit;
@@ -365,6 +365,7 @@ button.tb {
   justify-content: center;
   gap: 5px;
   cursor: pointer;
+  flex-shrink: 0;
   transition: background 120ms ease, color 120ms ease, opacity 120ms ease;
   white-space: nowrap;
 }
@@ -571,7 +572,7 @@ body[data-theme="paper"] .primary-btn { color: #fff; }
   transition: opacity 140ms ease, transform 140ms ease;
 }
 .popover.closed { opacity: 0; pointer-events: none; transform: translateY(8px); }
-#settings-popover { left: 50%; transform: translateX(-50%); }
+#settings-popover { left: 50%; transform: translateX(-50%); min-width: 312px; }
 #settings-popover.closed { transform: translateX(-50%) translateY(8px); }
 #export-popover { left: 50%; transform: translateX(40px); min-width: 205px; }
 #export-popover.closed { transform: translateX(40px) translateY(8px); }
@@ -609,6 +610,7 @@ body[data-theme="paper"] .primary-btn { color: #fff; }
   padding: 4px 8px;
   border-radius: 6px;
   cursor: pointer;
+  white-space: nowrap;
 }
 .seg button.active {
   background: var(--btn-active);

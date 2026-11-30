@@ -350,7 +350,7 @@ export class BoardView {
 
     const rot = this.store.view.rotation || 0;
     const theme = getTheme(this.store.view.theme);
-    const TRAIL_MS = 480;
+    const TRAIL_MS = 320;
     this.store.laserTrail = this.store.laserTrail.filter(pt => now - pt.ts < TRAIL_MS);
 
     if (this.store.laserTrail.length > 1) {
@@ -363,15 +363,15 @@ export class BoardView {
         const life = Math.max(0, 1 - (now - b.ts) / TRAIL_MS);
         const [ax, ay] = normToBoard(a.x, a.y, rot, this.boardW, this.boardH);
         const [bx, by] = normToBoard(b.x, b.y, rot, this.boardW, this.boardH);
-        ctx.strokeStyle = `rgba(255, 45, 85, ${(life * 0.36).toFixed(3)})`;
-        ctx.lineWidth = 4 + life * 10;
+        ctx.strokeStyle = `rgba(255, 45, 85, ${(life * 0.34).toFixed(3)})`;
+        ctx.lineWidth = 1.4 + life * 4.2;
         ctx.beginPath();
         ctx.moveTo(ax, ay);
         ctx.lineTo(bx, by);
         ctx.stroke();
 
-        ctx.strokeStyle = `rgba(255, 224, 230, ${(life * 0.92).toFixed(3)})`;
-        ctx.lineWidth = 1.5 + life * 2.8;
+        ctx.strokeStyle = `rgba(255, 228, 234, ${(life * 0.90).toFixed(3)})`;
+        ctx.lineWidth = 0.8 + life * 1.4;
         ctx.beginPath();
         ctx.moveTo(ax, ay);
         ctx.lineTo(bx, by);
@@ -385,14 +385,14 @@ export class BoardView {
       const [hx, hy] = normToBoard(h.x, h.y, rot, this.boardW, this.boardH);
       ctx.save();
       if (h.laser) {
-        const glow = ctx.createRadialGradient(hx, hy, 2, hx, hy, 23);
+        const glow = ctx.createRadialGradient(hx, hy, 1.2, hx, hy, 10.5);
         glow.addColorStop(0, "rgba(255, 255, 255, 0.98)");
-        glow.addColorStop(0.28, "rgba(255, 45, 85, 0.92)");
-        glow.addColorStop(0.65, "rgba(255, 45, 85, 0.24)");
+        glow.addColorStop(0.32, "rgba(255, 45, 85, 0.94)");
+        glow.addColorStop(0.68, "rgba(255, 45, 85, 0.25)");
         glow.addColorStop(1, "rgba(255, 45, 85, 0)");
         ctx.fillStyle = glow;
         ctx.beginPath();
-        ctx.arc(hx, hy, 23, 0, Math.PI * 2);
+        ctx.arc(hx, hy, 10.5, 0, Math.PI * 2);
         ctx.fill();
       } else if (h.eraser) {
         const r = Math.max(10, 0.018 * Math.min(this.boardW, this.boardH));

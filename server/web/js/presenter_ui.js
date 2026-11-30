@@ -7,8 +7,6 @@ import {
   getTheme,
   renderPageBackground,
   TEMPLATES,
-  TEMPLATE_LABELS,
-  THEME_ORDER,
 } from "./ink_engine.js";
 import { renderTexToPngBlob, renderTexToSvg } from "./tex_svg.js";
 import { SlateStore } from "./ws_client.js";
@@ -37,8 +35,6 @@ const swatchesEl = document.getElementById("swatches");
 const btnUndo = document.getElementById("btn-undo");
 const btnRedo = document.getElementById("btn-redo");
 const btnDual = document.getElementById("btn-dual");
-const btnTheme = document.getElementById("btn-theme");
-const btnTemplate = document.getElementById("btn-template");
 const btnBackdrop = document.getElementById("btn-backdrop");
 
 const pagesDrawer = document.getElementById("pages-drawer");
@@ -142,8 +138,12 @@ function updateUI() {
   btnUndo.disabled = !store.page?.canUndo;
   btnRedo.disabled = !store.page?.canRedo;
   btnDual.classList.toggle("active", !!view.dualBoard);
-  btnTheme.querySelector("span").textContent = getTheme(view.theme).label;
-  btnTemplate.querySelector("span").textContent = TEMPLATE_LABELS[view.template] || "Blank";
+  document.querySelectorAll("[data-set-theme]").forEach(b => {
+    b.classList.toggle("active", b.dataset.setTheme === view.theme);
+  });
+  document.querySelectorAll("[data-set-template]").forEach(b => {
+    b.classList.toggle("active", b.dataset.setTemplate === view.template);
+  });
   btnBackdrop.classList.toggle("active", !!store.page?.backdrop);
 
   // Tools
@@ -410,17 +410,19 @@ btnDual.addEventListener("click", () => {
   showToast(next ? "Dual-Board Sliding Mode" : "Single Board");
 });
 
-btnTheme.addEventListener("click", () => {
-  const i = (THEME_ORDER.indexOf(store.view.theme) + 1) % THEME_ORDER.length;
-  store.send({ type: "set_view", view: { theme: THEME_ORDER[i] } });
+document.querySelectorAll("[data-set-theme]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    store.send({ type: "set_view", view: { theme: btn.dataset.setTheme } });
+  });
 });
 
-btnTemplate.addEventListener("click", () => {
-  const i = (TEMPLATES.indexOf(store.view.template) + 1) % TEMPLATES.length;
-  store.send({ type: "set_view", view: { template: TEMPLATES[i] } });
+document.querySelectorAll("[data-set-template]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    store.send({ type: "set_view", view: { template: btn.dataset.setTemplate } });
+  });
 });
 
-document.getElementById("btn-rotate").addEventListener("click", () => {
+document.getElementById("btn-rotate")?.addEventListener("click", () => {
   store.send({ type: "set_view", view: { rotation: ((store.view.rotation || 0) + 1) % 4 } });
 });
 
