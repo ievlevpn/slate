@@ -32,6 +32,12 @@ export class SlateStore {
     this.laserTrail = [];
 
     this._listeners = new Map();
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && !this.wsOpen) {
+        this._retryDelay = 400;
+        this._scheduleProbeReconnect();
+      }
+    });
   }
 
   on(event, fn) {
@@ -54,36 +60,56 @@ export class SlateStore {
 
   connect() {
     clearTimeout(this._reconnectTimer);
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${proto}//${location.host}/ws`);
     this.ws = ws;
-    // If a stale browser tab stalls during handshake, retry promptly instead of waiting 15-30s
-    const connectGuard = setTimeout(() => {
-      if (ws.readyState === WebSocket.CONNECTING) {
-        try { ws.close(); } catch {}
-      }
-    }, 2500);
     ws.onopen = () => {
-      clearTimeout(connectGuard);
+      this._retryDelay = 800;
       this.wsOpen = true;
       this.everConnected = true;
       this.emit("status");
     };
     ws.onclose = () => {
-      clearTimeout(connectGuard);
+      if (this.ws !== ws) return;
+      this.ws = null;
       this.wsOpen = false;
       this.emit("status");
-      this._reconnectTimer = setTimeout(() => this.connect(), 800);
+      this._scheduleProbeReconnect();
     };
     ws.onerror = () => {
-      clearTimeout(connectGuard);
-      try { ws.close(); } catch {}
+      // Let onclose drive the HTTP-probe reconnect cleanly
     };
     ws.onmessage = (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
       this._handle(msg);
     };
+  }
+
+  // Probe plain HTTP /health before opening a WebSocket on reconnect.
+  // Avoids Firefox's per-origin failed-WebSocket penalty (network.websocket.delay-failed-reconnects),
+  // which otherwise stalls ALL tabs to 127.0.0.1:9877 in "Connecting..." for 10-60s!
+  _scheduleProbeReconnect() {
+    clearTimeout(this._reconnectTimer);
+    const base = this._retryDelay || 800;
+    const delay = document.hidden ? Math.max(base, 3000) : base;
+    this._retryDelay = Math.min(4000, Math.round(base * 1.4));
+    this._reconnectTimer = setTimeout(async () => {
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 1500);
+        const r = await fetch("/health", { cache: "no-store", signal: ctrl.signal });
+        clearTimeout(t);
+        if (r.ok) {
+          this.connect();
+          return;
+        }
+      } catch {}
+      this._scheduleProbeReconnect();
+    }, delay);
   }
 
   _syncCurrentIntoPages() {
