@@ -351,6 +351,60 @@ class LiveServerTests(unittest.IsolatedAsyncioTestCase):
                     self.assertAlmostEqual(st["points"][0][1], 0.3, places=2)
                     self.assertAlmostEqual(st["points"][1][0], 0.7, places=2)
                     self.assertAlmostEqual(st["points"][1][1], 0.3, places=2)
+
+                    # Paste a LaTeX RGBA snippet layer onto the new blank page via WS -> Kindle receives SYNC_BACKDROP!
+                    def make_rgba_tex_png(w: int = 8, h: int = 4) -> bytes:
+                        raw = b"".join(b"\x00" + bytes([255, 255, 255, 255]) * w for _ in range(h))
+
+                        def chunk(ctype: bytes, data: bytes) -> bytes:
+                            crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+                            return struct.pack("!I4s", len(data), ctype) + data + struct.pack("!I", crc)
+
+                        ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
+                        return (
+                            b"\x89PNG\r\n\x1a\n"
+                            + chunk(b"IHDR", ihdr)
+                            + chunk(b"IDAT", zlib.compress(raw))
+                            + chunk(b"IEND", b"")
+                        )
+
+                    tex_asset = srv.store.save_asset(make_rgba_tex_png(), "png")
+                    ws_r, ws_w = await ws_connect("127.0.0.1", srv.http_port)
+                    try:
+                        await ws_recv_json(ws_r)  # snapshot
+                        await ws_send_json(ws_w, {
+                            "type": "add_layer",
+                            "layer": {
+                                "kind": "latex",
+                                "tex": r"\pi",
+                                "src": f"/api/assets/{tex_asset}",
+                                "color": 0,
+                                "x": 0.2, "y": 0.2, "w": 0.3, "h": 0.1,
+                            },
+                        })
+                        await ws_recv_json(ws_r)  # page_state
+                        h5 = await asyncio.wait_for(dev_r.readexactly(5), timeout=2.0)
+                        t5, l5 = struct.unpack("<BI", h5)
+                        self.assertEqual(t5, ss.MSG_SYNC_BACKDROP)
+                        self.assertGreater(l5, 5)
+                        lp = await asyncio.wait_for(dev_r.readexactly(l5), timeout=2.0)
+                        lw, lh, lch = struct.unpack("<HHB", lp[:5])
+                        self.assertEqual(lch, 3)
+                        comp_px = zlib.decompress(lp[5:])
+                        self.assertEqual(len(comp_px), lw * lh * 3)
+                        # Tinted black ink pixels (0,0,0) must appear on the white canvas!
+                        self.assertIn(b"\x00\x00\x00", comp_px)
+
+                        # Deleting the layer clears the Kindle backdrop back to empty!
+                        lid = srv.board.page.layers[0]["id"]
+                        await ws_send_json(ws_w, {"type": "delete_layer", "id": lid})
+                        await ws_recv_json(ws_r)
+                        h6 = await asyncio.wait_for(dev_r.readexactly(5), timeout=2.0)
+                        t6, l6 = struct.unpack("<BI", h6)
+                        self.assertEqual((t6, l6), (ss.MSG_SYNC_BACKDROP, 0))
+                    finally:
+                        ws_w.close()
+                        await ws_w.wait_closed()
                 finally:
                     dev_w.close()
                     await dev_w.wait_closed()

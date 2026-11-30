@@ -195,3 +195,191 @@ def encode_backdrop_for_kindle(
 
     compressed = zlib.compress(raw_pixels, level=6)
     return w, h, channels, compressed
+
+
+# Mirror Kindle e-ink ink palette (kEinkColors in canvas_gfx.h)
+EINK_COLORS: list[tuple[int, int, int]] = [
+    (0, 0, 0),
+    (25, 88, 210),
+    (195, 118, 12),
+    (205, 36, 56),
+    (18, 128, 92),
+]
+
+
+def _decode_any_rgb(image_bytes: bytes, max_dim: int) -> tuple[int, int, bytes] | None:
+    decoded = decode_png_rgb(image_bytes, bg_rgb=(1.0, 1.0, 1.0))
+    if decoded is not None:
+        w, h, _ = decoded
+        if w > max_dim or h > max_dim:
+            resized = _sips_resize_to_png(image_bytes, max_dim)
+            if resized:
+                sdec = decode_png_rgb(resized, bg_rgb=(1.0, 1.0, 1.0))
+                if sdec is not None:
+                    return sdec
+        return decoded
+    resized = _sips_resize_to_png(image_bytes, max_dim)
+    if resized:
+        return decode_png_rgb(resized, bg_rgb=(1.0, 1.0, 1.0))
+    return None
+
+
+def _decode_png_alpha(png_bytes: bytes) -> tuple[int, int, bytes] | None:
+    """Extract 8-bit alpha channel from an RGBA/PNG LaTeX snippet."""
+    dec_w = decode_png_rgb(png_bytes, bg_rgb=(1.0, 1.0, 1.0))
+    dec_b = decode_png_rgb(png_bytes, bg_rgb=(0.0, 0.0, 0.0))
+    if not dec_w or not dec_b:
+        return None
+    w, h, wrgb = dec_w
+    _, _, brgb = dec_b
+    n = w * h
+    alpha = bytearray(n)
+    for i in range(n):
+        o = i * 3
+        a = 255 - (wrgb[o] - brgb[o])
+        alpha[i] = 0 if a < 0 else (255 if a > 255 else a)
+    return w, h, bytes(alpha)
+
+
+def _blit_rgb_fit(
+    canvas: bytearray, cw: int, ch: int, src: bytes, sw: int, sh: int, bx: int, by: int, bw: int, bh: int
+) -> None:
+    if sw <= 0 or sh <= 0 or bw <= 0 or bh <= 0:
+        return
+    scale = min(bw / sw, bh / sh)
+    dw = max(1, int(round(sw * scale)))
+    dh = max(1, int(round(sh * scale)))
+    ox = bx + (bw - dw) // 2
+    oy = by + (bh - dh) // 2
+    x0 = max(0, ox)
+    x1 = min(cw, ox + dw)
+    y0 = max(0, oy)
+    y1 = min(ch, oy + dh)
+    if x0 >= x1 or y0 >= y1:
+        return
+    mv = memoryview(src)
+    x_map = [min(sw - 1, ((x - ox) * sw) // dw) * 3 for x in range(x0, x1)]
+    for y in range(y0, y1):
+        sy = min(sh - 1, ((y - oy) * sh) // dh)
+        srow = sy * sw * 3
+        drow = (y * cw + x0) * 3
+        for i, sx3 in enumerate(x_map):
+            si = srow + sx3
+            di = drow + i * 3
+            canvas[di] = mv[si]
+            canvas[di + 1] = mv[si + 1]
+            canvas[di + 2] = mv[si + 2]
+
+
+def _blit_alpha_tinted_fit(
+    canvas: bytearray,
+    cw: int,
+    ch: int,
+    alpha: bytes,
+    sw: int,
+    sh: int,
+    bx: int,
+    by: int,
+    bw: int,
+    bh: int,
+    ink_rgb: tuple[int, int, int],
+) -> None:
+    if sw <= 0 or sh <= 0 or bw <= 0 or bh <= 0:
+        return
+    scale = min(bw / sw, bh / sh)
+    dw = max(1, int(round(sw * scale)))
+    dh = max(1, int(round(sh * scale)))
+    ox = bx + (bw - dw) // 2
+    oy = by + (bh - dh) // 2
+    x0 = max(0, ox)
+    x1 = min(cw, ox + dw)
+    y0 = max(0, oy)
+    y1 = min(ch, oy + dh)
+    if x0 >= x1 or y0 >= y1:
+        return
+    ir, ig, ib = ink_rgb
+    x_map = [min(sw - 1, ((x - ox) * sw) // dw) for x in range(x0, x1)]
+    for y in range(y0, y1):
+        sy = min(sh - 1, ((y - oy) * sh) // dh)
+        srow = sy * sw
+        drow = (y * cw + x0) * 3
+        for i, sx in enumerate(x_map):
+            a = alpha[srow + sx]
+            if a == 0:
+                continue
+            di = drow + i * 3
+            if a == 255:
+                canvas[di] = ir
+                canvas[di + 1] = ig
+                canvas[di + 2] = ib
+            else:
+                inv = 255 - a
+                canvas[di] = (ir * a + canvas[di] * inv) // 255
+                canvas[di + 1] = (ig * a + canvas[di + 1] * inv) // 255
+                canvas[di + 2] = (ib * a + canvas[di + 2] * inv) // 255
+
+
+def encode_page_composite_for_kindle(
+    backdrop_bytes: bytes | None,
+    layers: list[tuple[bytes, str, int, float, float, float, float]],
+    canvas_w: int,
+    canvas_h: int,
+    want_color: bool = True,
+    max_w: int = 760,
+    max_h: int = 980,
+) -> tuple[int, int, int, bytes] | None:
+    """Composite optional slide backdrop + pasted image/LaTeX layers onto a Kindle-matched bitmap.
+
+    Each item in `layers` is `(img_bytes, kind, color_idx, x, y, w, h)` in normalized 0..1 coords.
+    """
+    if not layers:
+        if not backdrop_bytes:
+            return None
+        return encode_backdrop_for_kindle(backdrop_bytes, want_color=want_color, max_w=max_w, max_h=max_h)
+
+    aspect = max(0.3, min(3.5, float(canvas_w) / max(1.0, float(canvas_h))))
+    if max_w / max_h > aspect:
+        ch = max_h
+        cw = max(16, int(round(ch * aspect)))
+    else:
+        cw = max_w
+        ch = max(16, int(round(cw / aspect)))
+
+    canvas = bytearray([255] * (cw * ch * 3))
+
+    if backdrop_bytes:
+        bdec = _decode_any_rgb(backdrop_bytes, max(cw, ch))
+        if bdec is not None:
+            bw, bh, brgb = bdec
+            _blit_rgb_fit(canvas, cw, ch, brgb, bw, bh, 0, 0, cw, ch)
+
+    for img_bytes, kind, color_idx, lx, ly, lw, lh in layers:
+        bx = int(round(lx * cw))
+        by = int(round(ly * ch))
+        bw = max(4, int(round(lw * cw)))
+        bh = max(4, int(round(lh * ch)))
+        if kind == "latex":
+            adec = _decode_png_alpha(img_bytes)
+            if adec is not None:
+                aw, ah, amask = adec
+                ink = EINK_COLORS[color_idx % len(EINK_COLORS)] if want_color else (0, 0, 0)
+                _blit_alpha_tinted_fit(canvas, cw, ch, amask, aw, ah, bx, by, bw, bh, ink)
+        else:
+            idec = _decode_any_rgb(img_bytes, max(bw, bh))
+            if idec is not None:
+                iw, ih, irgb = idec
+                _blit_rgb_fit(canvas, cw, ch, irgb, iw, ih, bx, by, bw, bh)
+
+    if want_color:
+        channels = 3
+        raw_pixels = bytes(canvas)
+    else:
+        channels = 1
+        n_px = cw * ch
+        gray = bytearray(n_px)
+        for i in range(n_px):
+            o = i * 3
+            gray[i] = (77 * canvas[o] + 150 * canvas[o + 1] + 29 * canvas[o + 2]) >> 8
+        raw_pixels = bytes(gray)
+
+    return cw, ch, channels, zlib.compress(raw_pixels, level=6)

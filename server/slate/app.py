@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote
 
-from .image_utils import encode_backdrop_for_kindle
+from .image_utils import encode_page_composite_for_kindle
 from .model import BoardState
 from .pdf_export import export_board_to_pdf
 from .pdf_import import render_pdf_to_pngs
@@ -95,8 +95,8 @@ class SlateServer:
         self._tcp_server: asyncio.AbstractServer | None = None
         self._http_server: asyncio.AbstractServer | None = None
         self._active_device_writer: asyncio.StreamWriter | None = None
-        self._last_synced_backdrop: str | None = None
-        self._backdrop_cache: dict[tuple[str, bool], bytes] = {}
+        self._last_synced_backdrop: Any = None
+        self._backdrop_cache: dict[Any, bytes] = {}
         self._save_task: asyncio.Task[None] | None = None
 
     def _log(self, msg: str) -> None:
@@ -247,6 +247,8 @@ class SlateServer:
                     raw = await reader.readexactly(4)
                     cw, ch = unpack_canvas_payload(raw)
                     await self.broadcast([self.board.set_device_canvas(cw, ch)])
+                    if not shadow and self.board.page.layers:
+                        await self._sync_backdrop_to_device()
                 elif msg_type == MSG_DEVICE_STATUS:
                     raw = await reader.readexactly(3)
                     batt, rssi, charging = unpack_status_payload(raw)
@@ -708,34 +710,70 @@ class SlateServer:
         if self._active_device_writer is None or self.board.device.get("shadow"):
             return
         url = self.board.page.backdrop
-        if url == self._last_synced_backdrop:
-            return
-        if not url or not url.startswith("/api/assets/") or self.store is None:
-            self._last_synced_backdrop = None
-            await self._send_to_device(pack_sync_backdrop_frame())
-            return
-
-        asset_name = url[len("/api/assets/") :]
-        want_color = bool(self.board.device.get("color", False))
-        cache_key = (asset_name, want_color)
-        frame = self._backdrop_cache.get(cache_key)
-        if frame is None:
-            res = self.store.read_asset(asset_name)
-            if res is None:
+        layers = self.board.page.layers or []
+        layer_specs = tuple(
+            (
+                str(ly.get("src") or ""),
+                str(ly.get("kind") or "image"),
+                int(ly.get("color", 0)),
+                float(ly.get("x", 0.15)),
+                float(ly.get("y", 0.15)),
+                float(ly.get("w", 0.35)),
+                float(ly.get("h", 0.20)),
+            )
+            for ly in layers
+            if isinstance(ly.get("src"), str) and str(ly.get("src")).startswith("/api/assets/")
+        )
+        has_backdrop = isinstance(url, str) and url.startswith("/api/assets/")
+        if (not has_backdrop and not layer_specs) or self.store is None:
+            if self._last_synced_backdrop is not None:
                 self._last_synced_backdrop = None
                 await self._send_to_device(pack_sync_backdrop_frame())
+            return
+
+        want_color = bool(self.board.device.get("color", False))
+        cw = int(self.board.device.get("width", 1860))
+        ch = int(self.board.device.get("height", 2480))
+        sig = (url if has_backdrop else None, layer_specs, want_color, cw if layer_specs else 0, ch if layer_specs else 0)
+        if sig == self._last_synced_backdrop:
+            return
+
+        frame = self._backdrop_cache.get(sig)
+        if frame is None:
+            prefix = "/api/assets/"
+            backdrop_bytes: bytes | None = None
+            if has_backdrop and url:
+                res = self.store.read_asset(url[len(prefix) :])
+                if res is not None:
+                    backdrop_bytes = res[0]
+            layer_payloads: list[tuple[bytes, str, int, float, float, float, float]] = []
+            for lsrc, lkind, lcol, lx, ly, lw, lh in layer_specs:
+                lres = self.store.read_asset(lsrc[len(prefix) :])
+                if lres is not None:
+                    layer_payloads.append((lres[0], lkind, lcol, lx, ly, lw, lh))
+            if backdrop_bytes is None and not layer_payloads:
+                if self._last_synced_backdrop is not None:
+                    self._last_synced_backdrop = None
+                    await self._send_to_device(pack_sync_backdrop_frame())
                 return
-            img_bytes, _ = res
             loop = asyncio.get_running_loop()
-            encoded = await loop.run_in_executor(None, encode_backdrop_for_kindle, img_bytes, want_color)
+            encoded = await loop.run_in_executor(
+                None,
+                encode_page_composite_for_kindle,
+                backdrop_bytes,
+                layer_payloads,
+                cw,
+                ch,
+                want_color,
+            )
             if encoded is None:
                 return
-            bw, bh, ch, zdata = encoded
-            frame = pack_sync_backdrop_frame(bw, bh, ch, zdata)
+            bw, bh, ch_cnt, zdata = encoded
+            frame = pack_sync_backdrop_frame(bw, bh, ch_cnt, zdata)
             if len(self._backdrop_cache) >= 24:
                 self._backdrop_cache.pop(next(iter(self._backdrop_cache)))
-            self._backdrop_cache[cache_key] = frame
-        self._last_synced_backdrop = url
+            self._backdrop_cache[sig] = frame
+        self._last_synced_backdrop = sig
         await self._send_to_device(frame)
 
     async def _sync_page_to_device(self) -> None:
@@ -817,12 +855,15 @@ class SlateServer:
             )
         elif kind == "add_layer":
             await self.broadcast(self.board.add_layer(cmd.get("layer") or {}))
+            await self._sync_backdrop_to_device()
         elif kind == "update_layer":
             lid = int(cmd.get("id", -1))
             await self.broadcast(self.board.update_layer(lid, cmd.get("patch") or {}))
+            await self._sync_backdrop_to_device()
         elif kind == "delete_layer":
             lid = int(cmd.get("id", -1))
             await self.broadcast(self.board.delete_layer(lid))
+            await self._sync_backdrop_to_device()
         elif kind == "snap_stroke":
             sid = int(cmd.get("id", 0))
             pts = cmd.get("points") or []
