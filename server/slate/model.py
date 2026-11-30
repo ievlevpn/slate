@@ -93,6 +93,7 @@ def default_view_settings() -> dict[str, Any]:
         "eraserMode": "stroke",
         "shapeAssist": False,
         "stageHoverDot": True,
+        "chalkifySlides": False,
         "crop": {"top": 0.0, "bottom": 0.0, "left": 0.0, "right": 0.0},
     }
 
@@ -102,6 +103,8 @@ class Page:
     page_id: int
     strokes: list[dict[str, Any]] = field(default_factory=list)
     backdrop: str | None = None
+    bookmark: str | None = None
+    layers: list[dict[str, Any]] = field(default_factory=list)
     undo_stack: list[dict[str, Any]] = field(default_factory=list)
     redo_stack: list[dict[str, Any]] = field(default_factory=list)
 
@@ -110,16 +113,23 @@ class Page:
             "id": self.page_id,
             "strokes": self.strokes,
             "backdrop": self.backdrop,
+            "bookmark": self.bookmark,
+            "layers": self.layers,
             "canUndo": len(self.undo_stack) > 0,
             "canRedo": len(self.redo_stack) > 0,
         }
 
     def to_storage(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "id": self.page_id,
             "strokes": self.strokes,
             "backdrop": self.backdrop,
         }
+        if self.bookmark:
+            d["bookmark"] = self.bookmark
+        if self.layers:
+            d["layers"] = self.layers
+        return d
 
 
 class BoardState:
@@ -134,8 +144,10 @@ class BoardState:
 
         self._next_page_id = 1
         self._next_stroke_id = 1
+        self._next_layer_id = 1
         self.pages: list[Page] = [self._make_page()]
         self.current_index: int = 0
+        self.pinned_page_index: int | None = None
 
         self.tool: str = "pen"
         self.color: int = 0
@@ -178,10 +190,21 @@ class BoardState:
         return self.pages[self.current_index]
 
     @property
-    def prev_page(self) -> Page | None:
+    def left_page_index(self) -> int | None:
+        if (
+            self.pinned_page_index is not None
+            and 0 <= self.pinned_page_index < len(self.pages)
+            and self.pinned_page_index != self.current_index
+        ):
+            return self.pinned_page_index
         if self.current_index > 0:
-            return self.pages[self.current_index - 1]
+            return self.current_index - 1
         return None
+
+    @property
+    def prev_page(self) -> Page | None:
+        idx = self.left_page_index
+        return self.pages[idx] if idx is not None else None
 
     def _in_crop_margin(self, x: float, y: float) -> bool:
         crop = self.view.get("crop") or {}
@@ -198,6 +221,7 @@ class BoardState:
             "createdAt": self.created_at,
             "updatedAt": self.updated_at,
             "currentIndex": self.current_index,
+            "pinnedPageIndex": self.pinned_page_index,
             "view": copy.deepcopy(self.view),
             "pages": [p.to_storage() for p in self.pages],
         }
@@ -217,7 +241,16 @@ class BoardState:
         view = default_view_settings()
         saved_view = data.get("view") or {}
         if isinstance(saved_view, dict):
-            for k in ("theme", "template", "rotation", "dualBoard", "eraserMode", "shapeAssist", "stageHoverDot"):
+            for k in (
+                "theme",
+                "template",
+                "rotation",
+                "dualBoard",
+                "eraserMode",
+                "shapeAssist",
+                "stageHoverDot",
+                "chalkifySlides",
+            ):
                 if k in saved_view:
                     view[k] = saved_view[k]
             if isinstance(saved_view.get("crop"), dict):
@@ -228,13 +261,27 @@ class BoardState:
         loaded_pages: list[Page] = []
         max_pid = 0
         max_sid = 0
+        max_lid = 0
         for raw_p in data.get("pages") or []:
             pid = int(raw_p.get("id") or (max_pid + 1))
             max_pid = max(max_pid, pid)
             strokes = list(raw_p.get("strokes") or [])
             for s in strokes:
                 max_sid = max(max_sid, int(s.get("id", 0)))
-            loaded_pages.append(Page(page_id=pid, strokes=strokes, backdrop=raw_p.get("backdrop")))
+            layers = list(raw_p.get("layers") or [])
+            for ly in layers:
+                max_lid = max(max_lid, int(ly.get("id", 0)))
+            bm = raw_p.get("bookmark")
+            bm_str = str(bm).strip()[:80] if bm else None
+            loaded_pages.append(
+                Page(
+                    page_id=pid,
+                    strokes=strokes,
+                    backdrop=raw_p.get("backdrop"),
+                    bookmark=bm_str or None,
+                    layers=layers,
+                )
+            )
 
         if not loaded_pages:
             loaded_pages = [Page(page_id=1)]
@@ -243,8 +290,14 @@ class BoardState:
         self.pages = loaded_pages
         self._next_page_id = max_pid + 1
         self._next_stroke_id = max_sid + 1
+        self._next_layer_id = max_lid + 1
         idx = int(data.get("currentIndex", 0))
         self.current_index = max(0, min(len(self.pages) - 1, idx))
+        raw_pin = data.get("pinnedPageIndex")
+        if isinstance(raw_pin, int) and 0 <= raw_pin < len(self.pages):
+            self.pinned_page_index = raw_pin
+        else:
+            self.pinned_page_index = None
         self.dirty = False
 
     def snapshot(self) -> dict[str, Any]:
@@ -261,6 +314,8 @@ class BoardState:
             "view": copy.deepcopy(self.view),
             "pageIndex": self.current_index,
             "pageCount": len(self.pages),
+            "pinnedPageIndex": self.pinned_page_index,
+            "leftPageIndex": self.left_page_index,
             "page": self.page.to_wire(),
             "prevPage": self.prev_page.to_wire() if self.prev_page else None,
             "pages": [p.to_wire() for p in self.pages],
@@ -272,6 +327,8 @@ class BoardState:
             "type": "page_state",
             "pageIndex": self.current_index,
             "pageCount": len(self.pages),
+            "pinnedPageIndex": self.pinned_page_index,
+            "leftPageIndex": self.left_page_index,
             "page": self.page.to_wire(),
             "prevPage": self.prev_page.to_wire() if self.prev_page else None,
             "pages": [p.to_wire() for p in self.pages],
@@ -327,7 +384,7 @@ class BoardState:
         color: int | None = None,
         width: float | None = None,
     ) -> dict[str, Any]:
-        if tool in ("pen", "marker", "pencil", "highlighter", "eraser"):
+        if tool in ("pen", "marker", "pencil", "highlighter", "eraser", "laser"):
             self.tool = tool
         if color is not None:
             self.color = max(0, min(4, int(color)))
@@ -353,6 +410,8 @@ class BoardState:
             self.view["shapeAssist"] = bool(patch["shapeAssist"])
         if "stageHoverDot" in patch:
             self.view["stageHoverDot"] = bool(patch["stageHoverDot"])
+        if "chalkifySlides" in patch:
+            self.view["chalkifySlides"] = bool(patch["chalkifySlides"])
         if isinstance(patch.get("crop"), dict):
             for side in ("top", "bottom", "left", "right"):
                 if side in patch["crop"]:
@@ -538,6 +597,14 @@ class BoardState:
         pressure = round(max(0.0, min(1.0, pressure)), 4)
         is_eraser = bool(flags & FLAG_ERASER) or (self.tool == "eraser")
         is_button = bool(flags & FLAG_BUTTON)
+        is_laser_tool = (self.tool == "laser") and not is_eraser
+
+        if is_laser_tool:
+            if msg_type in (MSG_PEN_NEAR, MSG_PEN_DOWN, MSG_PEN_MOVE):
+                return [{"type": "hover", "x": x, "y": y, "eraser": False, "laser": True, "t": t_ms}]
+            if msg_type == MSG_PEN_LEAVE:
+                return [{"type": "hover_leave"}]
+            return []
 
         if msg_type == MSG_PEN_NEAR:
             if count_device_event and self._in_crop_margin(x, y) and not is_button:
@@ -720,7 +787,10 @@ class BoardState:
             self._finish_stroke()
         if self.active_erasing:
             self._finish_erase()
-        self.pages.insert(self.current_index + 1, self._make_page(backdrop=backdrop))
+        insert_at = self.current_index + 1
+        self.pages.insert(insert_at, self._make_page(backdrop=backdrop))
+        if self.pinned_page_index is not None and self.pinned_page_index >= insert_at:
+            self.pinned_page_index += 1
         self.current_index += 1
         self._touch()
         return [self._page_event(slide_dir=1)]
@@ -734,9 +804,23 @@ class BoardState:
             ns["id"] = self._next_stroke_id
             self._next_stroke_id += 1
             cloned_strokes.append(ns)
-        p = Page(page_id=self._next_page_id, strokes=cloned_strokes, backdrop=src.backdrop)
+        cloned_layers = []
+        for ly in src.layers:
+            nly = copy.deepcopy(ly)
+            nly["id"] = self._next_layer_id
+            self._next_layer_id += 1
+            cloned_layers.append(nly)
+        p = Page(
+            page_id=self._next_page_id,
+            strokes=cloned_strokes,
+            backdrop=src.backdrop,
+            bookmark=src.bookmark,
+            layers=cloned_layers,
+        )
         self._next_page_id += 1
         self.pages.insert(idx + 1, p)
+        if self.pinned_page_index is not None and self.pinned_page_index >= idx + 1:
+            self.pinned_page_index += 1
         self.current_index = idx + 1
         self._touch()
         return [self._page_event(slide_dir=1)]
@@ -746,7 +830,81 @@ class BoardState:
             return self.clear_page()
         idx = self.current_index if index is None else max(0, min(len(self.pages) - 1, index))
         self.pages.pop(idx)
+        if self.pinned_page_index is not None:
+            if self.pinned_page_index == idx:
+                self.pinned_page_index = None
+            elif self.pinned_page_index > idx:
+                self.pinned_page_index -= 1
         self.current_index = min(self.current_index, len(self.pages) - 1)
+        self._touch()
+        return [self._page_event()]
+
+    def pin_page(self, index: int | None) -> list[dict[str, Any]]:
+        """Pin a reference page on the left board in Dual-Board mode (None or same index unpins)."""
+        if index is None:
+            self.pinned_page_index = None
+        else:
+            idx = max(0, min(len(self.pages) - 1, int(index)))
+            self.pinned_page_index = None if self.pinned_page_index == idx else idx
+        self._touch()
+        return [self._page_event()]
+
+    def set_page_bookmark(self, index: int | None, label: str | None) -> list[dict[str, Any]]:
+        idx = self.current_index if index is None else max(0, min(len(self.pages) - 1, int(index)))
+        clean = str(label or "").strip()[:80]
+        self.pages[idx].bookmark = clean or None
+        self._touch()
+        return [self._page_event()]
+
+    def add_layer(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
+        kind = spec.get("kind")
+        if kind not in ("image", "latex"):
+            return []
+        lid = self._next_layer_id
+        self._next_layer_id += 1
+        layer: dict[str, Any] = {
+            "id": lid,
+            "kind": kind,
+            "x": round(max(0.0, min(0.95, float(spec.get("x", 0.15)))), 4),
+            "y": round(max(0.0, min(0.95, float(spec.get("y", 0.15)))), 4),
+            "w": round(max(0.05, min(0.95, float(spec.get("w", 0.40)))), 4),
+            "h": round(max(0.04, min(0.95, float(spec.get("h", 0.25)))), 4),
+        }
+        if spec.get("src"):
+            layer["src"] = str(spec["src"])
+        if kind == "latex":
+            layer["tex"] = str(spec.get("tex") or "")[:600]
+            layer["color"] = max(0, min(4, int(spec.get("color", self.color))))
+        self.page.layers.append(layer)
+        self._touch()
+        return [self._page_event()]
+
+    def update_layer(self, layer_id: int, patch: dict[str, Any]) -> list[dict[str, Any]]:
+        for ly in self.page.layers:
+            if int(ly.get("id", -1)) == layer_id:
+                if "x" in patch:
+                    ly["x"] = round(max(-0.2, min(0.98, float(patch["x"]))), 4)
+                if "y" in patch:
+                    ly["y"] = round(max(-0.2, min(0.98, float(patch["y"]))), 4)
+                if "w" in patch:
+                    ly["w"] = round(max(0.05, min(1.0, float(patch["w"]))), 4)
+                if "h" in patch:
+                    ly["h"] = round(max(0.04, min(1.0, float(patch["h"]))), 4)
+                if "tex" in patch and ly.get("kind") == "latex":
+                    ly["tex"] = str(patch["tex"])[:600]
+                if "src" in patch:
+                    ly["src"] = str(patch["src"])
+                if "color" in patch:
+                    ly["color"] = max(0, min(4, int(patch["color"])))
+                self._touch()
+                return [self._page_event()]
+        return []
+
+    def delete_layer(self, layer_id: int) -> list[dict[str, Any]]:
+        before = len(self.page.layers)
+        self.page.layers = [ly for ly in self.page.layers if int(ly.get("id", -1)) != layer_id]
+        if len(self.page.layers) == before:
+            return []
         self._touch()
         return [self._page_event()]
 

@@ -118,6 +118,70 @@ class StorageAndPdfTests(unittest.TestCase):
                     for img in rendered:
                         self.assertTrue(img.startswith(b"\x89PNG\r\n\x1a\n"))
 
+    def test_pdf_bookmarks_page_range_chalkify_and_layers(self) -> None:
+        import struct
+        import zlib
+
+        def make_white_png(w: int = 12, h: int = 10) -> bytes:
+            raw = b"".join(b"\x00" + bytes([250, 250, 250]) * w for _ in range(h))
+
+            def chunk(ctype: bytes, data: bytes) -> bytes:
+                crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+                return struct.pack("!I4s", len(data), ctype) + data + struct.pack("!I", crc)
+
+            ihdr = struct.pack("!IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp))
+            b = BoardState(session_id="lec-toc", title="Stochastic Calculus")
+            slide_asset = store.save_asset(make_white_png(), "png")
+            b.set_page_backdrop(f"/api/assets/{slide_asset}")
+            b.set_page_bookmark(0, "Lecture 1: Setup")
+            b.add_layer({
+                "kind": "image",
+                "src": f"/api/assets/{slide_asset}",
+                "x": 0.1, "y": 0.1, "w": 0.3, "h": 0.2,
+            })
+
+            b.page_new()
+            b.set_page_bookmark(1, "Theorem 2.1 (Ito)")
+            b.page_new()
+            b.page_new()
+            b.set_page_bookmark(3, "Lecture 2: Martingales")
+            b.pin_page(1)
+
+            # Persistence roundtrip preserves bookmarks, layers, chalkifySlides, and pinnedPageIndex
+            b.update_view({"chalkifySlides": True})
+            store.save_session(b.to_storage())
+            loaded = BoardState()
+            raw = store.load_session("lec-toc")
+            assert raw is not None
+            loaded.load_from_storage(raw)
+            self.assertEqual(loaded.pinned_page_index, 1)
+            self.assertTrue(loaded.view["chalkifySlides"])
+            self.assertEqual(loaded.pages[1].bookmark, "Theorem 2.1 (Ito)")
+            self.assertEqual(len(loaded.pages[0].layers), 1)
+
+            # Full PDF has /Outlines TOC with all 3 bookmarks & chalkified slide differs from non-chalkified
+            full_pdf = export_board_to_pdf(loaded, store=store)
+            self.assertIn(b"/Type /Outlines", full_pdf)
+            self.assertIn(b"/PageMode /UseOutlines", full_pdf)
+            self.assertIn(b"Theorem 2.1 \\(Ito\\)", full_pdf)
+
+            loaded.update_view({"chalkifySlides": False})
+            normal_pdf = export_board_to_pdf(loaded, store=store)
+            self.assertNotEqual(full_pdf, normal_pdf)
+
+            # Page-range export (pages 2..3 of 4) produces a 2-page PDF with only page 2's bookmark
+            ranged_pdf = export_board_to_pdf(loaded, store=store, page_start=2, page_end=3)
+            self.assertIn(b"Theorem 2.1 \\(Ito\\)", ranged_pdf)
+            self.assertNotIn(b"Lecture 1: Setup", ranged_pdf)
+            self.assertNotIn(b"Lecture 2: Martingales", ranged_pdf)
+            if shutil.which("mutool") or shutil.which("pdftoppm"):
+                pngs = render_pdf_to_pngs(ranged_pdf, dpi=72)
+                self.assertEqual(len(pngs), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

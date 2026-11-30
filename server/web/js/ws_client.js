@@ -17,11 +17,14 @@ export class SlateStore {
       eraserMode: "stroke",
       shapeAssist: false,
       stageHoverDot: true,
+      chalkifySlides: false,
       crop: { top: 0, bottom: 0, left: 0, right: 0 },
     };
     this.pageIndex = 0;
     this.pageCount = 1;
-    this.page = { id: 1, strokes: [], backdrop: null, canUndo: false, canRedo: false };
+    this.pinnedPageIndex = null;
+    this.leftPageIndex = null;
+    this.page = { id: 1, strokes: [], backdrop: null, bookmark: null, layers: [], canUndo: false, canRedo: false };
     this.prevPage = null;
     this.pages = [this.page];
     this.activeStroke = null;
@@ -98,6 +101,8 @@ export class SlateStore {
         this.view = { ...this.view, ...(msg.view || {}) };
         this.pageIndex = msg.pageIndex || 0;
         this.pageCount = msg.pageCount || 1;
+        this.pinnedPageIndex = msg.pinnedPageIndex ?? null;
+        this.leftPageIndex = msg.leftPageIndex ?? null;
         this.page = msg.page;
         this.prevPage = msg.prevPage || null;
         this.pages = msg.pages || [this.page];
@@ -160,6 +165,8 @@ export class SlateStore {
       case "page_state":
         this.pageIndex = msg.pageIndex;
         this.pageCount = msg.pageCount;
+        this.pinnedPageIndex = msg.pinnedPageIndex ?? null;
+        this.leftPageIndex = msg.leftPageIndex ?? null;
         this.page = msg.page;
         this.prevPage = msg.prevPage || null;
         if (msg.pages) this.pages = msg.pages;
@@ -223,6 +230,14 @@ export class SlateStore {
       method: "POST",
       headers: { "X-Filename": file.name || "slides.pdf" },
       body: file,
+    });
+    return r.json();
+  }
+  async uploadLayer(blob, filename = "snippet.png") {
+    const r = await fetch("/api/upload-layer", {
+      method: "POST",
+      headers: { "X-Filename": filename },
+      body: blob,
     });
     return r.json();
   }

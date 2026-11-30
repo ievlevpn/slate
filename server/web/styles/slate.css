@@ -789,3 +789,198 @@ body.stage-mode #welcome-card {
   font-size: 11.5px;
   color: var(--muted);
 }
+
+/* Pinned Reference Badge */
+#pin-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 11px;
+  border-radius: 999px;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+#pin-pill.hidden { display: none; }
+#pin-pill .pin-x { opacity: 0.7; font-size: 14px; line-height: 1; }
+#pin-pill:hover .pin-x { opacity: 1; }
+
+/* Bookmarks Jump Bar & Page Badges */
+.bookmarks-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--surface-border);
+  max-height: 92px;
+  overflow-y: auto;
+}
+.bookmarks-bar.hidden { display: none; }
+.bm-chip {
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--surface-border);
+  background: var(--btn-hover);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bm-chip:hover { border-color: var(--accent); color: var(--accent); }
+.thumb-bm {
+  font-size: 10.5px;
+  color: var(--accent);
+  font-weight: 600;
+  padding: 0 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mini-btn.pinned {
+  background: var(--accent);
+  color: #0b0f17;
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+/* PDF Page Range Inputs */
+.pdf-range-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.pdf-range-row input[type="number"] {
+  width: 58px;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid var(--surface-border);
+  background: var(--btn-hover);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+
+/* Movable & Resizable Pasted Image / LaTeX Layers (Presenter Studio only) */
+.layers-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+body.presentation .layers-overlay,
+body.stage-mode .layers-overlay {
+  display: none;
+}
+.layer-box {
+  position: absolute;
+  pointer-events: auto;
+  cursor: grab;
+  border: 1.5px dashed transparent;
+  border-radius: 6px;
+  transition: border-color 120ms ease;
+}
+.layer-box:hover {
+  border-color: var(--accent);
+  background: rgba(124, 196, 250, 0.06);
+}
+.layer-box:active { cursor: grabbing; }
+.layer-del {
+  position: absolute;
+  top: -10px;
+  right: -10px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid var(--surface-border);
+  background: var(--surface-solid);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: opacity 120ms ease;
+}
+.layer-resize {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  background: var(--accent);
+  cursor: nwse-resize;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.layer-box:hover .layer-del,
+.layer-box:hover .layer-resize {
+  opacity: 1;
+}
+
+/* LaTeX Equation Modal */
+#latex-modal {
+  position: fixed;
+  inset: 0;
+  background: rgba(8, 10, 15, 0.56);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+}
+#latex-modal.closed { display: none; }
+.latex-card {
+  width: min(560px, calc(100vw - 32px));
+  padding: 18px 20px;
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+#latex-input {
+  width: 100%;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--surface-border);
+  background: var(--btn-hover);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  box-sizing: border-box;
+}
+#latex-input:focus { outline: 2px solid var(--accent); }
+.latex-preview {
+  min-height: 82px;
+  padding: 14px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.22);
+  border: 1px solid var(--surface-border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow-x: auto;
+}
+.latex-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.latex-hint {
+  font-size: 11.5px;
+  color: var(--muted);
+}

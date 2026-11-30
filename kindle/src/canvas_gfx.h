@@ -71,6 +71,7 @@ enum class IconKind {
     Highlighter,
     Eraser,
     Lasso,
+    Laser,
     TemplateBlank,
     TemplateRuled,
     TemplateDots,

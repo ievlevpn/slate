@@ -39,7 +39,7 @@ FLAG_CHARGING = 0x01
 FLAG_HELLO_SHADOW = 0x01
 FLAG_HELLO_COLOR = 0x02
 
-TOOL_NAMES = {0: "pen", 1: "highlighter", 2: "eraser", 3: "marker", 4: "pencil"}
+TOOL_NAMES = {0: "pen", 1: "highlighter", 2: "eraser", 3: "marker", 4: "pencil", 6: "laser"}
 TOOL_IDS = {v: k for k, v in TOOL_NAMES.items()}
 TEMPLATE_NAMES = {0: "blank", 1: "ruled", 2: "dots", 3: "graph"}
 TEMPLATE_IDS = {v: k for k, v in TEMPLATE_NAMES.items()}

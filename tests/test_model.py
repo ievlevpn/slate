@@ -85,6 +85,54 @@ class ModelFeatureTests(unittest.TestCase):
         self.assertEqual(b.page.strokes[0]["tool"], "highlighter")
         self.assertEqual(b.page.strokes[0]["color"], 2)
 
+    def test_pinned_reference_board_bookmarks_layers_and_laser_tool(self) -> None:
+        b = ss.BoardState()
+        b.set_page_bookmark(0, "Theorem 1.1")
+        b.page_new()
+        b.page_new()
+        b.page_new()
+        self.assertEqual(len(b.pages), 4)
+        self.assertEqual(b.current_index, 3)
+        self.assertEqual(b.left_page_index, 2)
+
+        # Pin page 0 -> left board stays locked to page 0 even while on page 3!
+        b.pin_page(0)
+        self.assertEqual(b.pinned_page_index, 0)
+        self.assertEqual(b.left_page_index, 0)
+        assert b.prev_page is not None
+        self.assertEqual(b.prev_page.bookmark, "Theorem 1.1")
+
+        # Moving back to page 0 falls back cleanly (never duplicates page 0 on both panes)
+        b.switch_page(0)
+        self.assertIsNone(b.left_page_index)
+        b.switch_page(2)
+        self.assertEqual(b.left_page_index, 0)
+
+        # Unpin by toggling same index
+        b.pin_page(0)
+        self.assertIsNone(b.pinned_page_index)
+        self.assertEqual(b.left_page_index, 1)
+
+        # Layers: add, update, delete
+        b.add_layer({"kind": "latex", "tex": r"\int_0^1 x\,dx", "src": "/api/assets/eq.png", "x": 0.2, "y": 0.2, "w": 0.3, "h": 0.1})
+        self.assertEqual(len(b.page.layers), 1)
+        lid = b.page.layers[0]["id"]
+        b.update_layer(lid, {"x": 0.45, "y": 0.55})
+        self.assertAlmostEqual(b.page.layers[0]["x"], 0.45, places=3)
+        b.delete_layer(lid)
+        self.assertEqual(len(b.page.layers), 0)
+
+        # Dedicated Laser Tool: Down/Move emit laser hover events without creating strokes!
+        b.set_tool("laser")
+        evs = b.handle_pen(ss.MSG_PEN_DOWN, 0.4, 0.5, 0.8, 0, 100)
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["type"], "hover")
+        self.assertTrue(evs[0]["laser"])
+        evs2 = b.handle_pen(ss.MSG_PEN_MOVE, 0.6, 0.5, 0.8, 0, 110)
+        self.assertTrue(evs2[0]["laser"])
+        b.handle_pen(ss.MSG_PEN_UP, 0.6, 0.5, 0.0, 0, 120)
+        self.assertEqual(len(b.page.strokes), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -63,7 +63,7 @@ Why normalized `u16` coordinates?
 ### Tool Frame (`4` bytes total: `1` type + `3` payload)
 
 - `0x20` — `SET_TOOL`
-  - `u8 tool`: `0` = pen, `1` = highlighter, `2` = eraser, `3` = marker, `4` = pencil
+  - `u8 tool`: `0` = pen, `1` = highlighter, `2` = eraser, `3` = marker, `4` = pencil, `6` = laser
   - `u8 color_idx`: semantic palette slot (`0` = primary chalk/ink, `1` = accent blue, `2` = accent gold, `3` = accent coral, `4` = accent mint)
   - `u8 width_10x`: nominal stroke width × 10 (e.g. `28` = `2.8`)
 

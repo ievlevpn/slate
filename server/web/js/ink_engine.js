@@ -284,7 +284,15 @@ export function drawStroke(ctx, stroke, rotation, boardW, boardH, themeName) {
   ctx.restore();
 }
 
-export function renderPageBackground(ctx, boardW, boardH, themeName, template, backdropImg) {
+export function renderPageBackground(
+  ctx,
+  boardW,
+  boardH,
+  themeName,
+  template,
+  backdropImg,
+  chalkifySlides = false
+) {
   const theme = getTheme(themeName);
   ctx.fillStyle = theme.bg;
   ctx.fillRect(0, 0, boardW, boardH);
@@ -306,13 +314,19 @@ export function renderPageBackground(ctx, boardW, boardH, themeName, template, b
     ctx.fillRect(0, 0, boardW, boardH);
   }
 
-  // Optional slide backdrop (aspect-fit)
+  // Optional slide backdrop (aspect-fit, with optional dark-mode "Chalkify" hue-preserving invert)
   if (backdropImg && backdropImg.complete && backdropImg.naturalWidth > 0) {
     const scale = Math.min(boardW / backdropImg.naturalWidth, boardH / backdropImg.naturalHeight);
     const dw = backdropImg.naturalWidth * scale;
     const dh = backdropImg.naturalHeight * scale;
     ctx.save();
-    ctx.globalAlpha = theme.dark ? 0.94 : 0.98;
+    if (chalkifySlides && theme.dark) {
+      ctx.filter = "invert(0.92) hue-rotate(180deg) contrast(1.06) brightness(0.92)";
+      ctx.globalCompositeOperation = "screen";
+      ctx.globalAlpha = 0.94;
+    } else {
+      ctx.globalAlpha = theme.dark ? 0.94 : 0.98;
+    }
     ctx.drawImage(backdropImg, (boardW - dw) / 2, (boardH - dh) / 2, dw, dh);
     ctx.restore();
   }

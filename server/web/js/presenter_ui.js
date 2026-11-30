@@ -10,6 +10,7 @@ import {
   TEMPLATE_LABELS,
   THEME_ORDER,
 } from "./ink_engine.js";
+import { renderTexToPngBlob, renderTexToSvg } from "./tex_svg.js";
 import { SlateStore } from "./ws_client.js";
 
 const store = new SlateStore();
@@ -42,6 +43,14 @@ const btnBackdrop = document.getElementById("btn-backdrop");
 
 const pagesDrawer = document.getElementById("pages-drawer");
 const pagesList = document.getElementById("pages-list");
+const bookmarksBar = document.getElementById("bookmarks-bar");
+const pinPill = document.getElementById("pin-pill");
+const pinPillLabel = document.getElementById("pin-pill-label");
+const latexModal = document.getElementById("latex-modal");
+const latexInput = document.getElementById("latex-input");
+const latexPreview = document.getElementById("latex-preview");
+const pdfFromInput = document.getElementById("pdf-from");
+const pdfToInput = document.getElementById("pdf-to");
 const sessionsDrawer = document.getElementById("sessions-drawer");
 const sessionsList = document.getElementById("sessions-list");
 const settingsPop = document.getElementById("settings-popover");
@@ -121,6 +130,15 @@ function updateUI() {
   }
 
   pageLabel.textContent = `${store.pageIndex + 1} / ${store.pageCount}`;
+  if (pinPill) {
+    const pinned = store.pinnedPageIndex !== null && store.pinnedPageIndex !== undefined;
+    pinPill.classList.toggle("hidden", !pinned);
+    if (pinned) {
+      const pPg = store.pages[store.pinnedPageIndex];
+      const bm = pPg?.bookmark ? ` · ${pPg.bookmark}` : "";
+      pinPillLabel.textContent = `Pinned: p.${store.pinnedPageIndex + 1}${bm}`;
+    }
+  }
   btnUndo.disabled = !store.page?.canUndo;
   btnRedo.disabled = !store.page?.canRedo;
   btnDual.classList.toggle("active", !!view.dualBoard);
@@ -142,7 +160,8 @@ function updateUI() {
     el.style.background = hex;
     el.title = `Color ${idx + 1} (key ${idx + 1})`;
     el.addEventListener("click", () => {
-      store.send({ type: "set_tool", color: idx, tool: tool.tool === "eraser" ? "pen" : tool.tool });
+      const targetTool = (tool.tool === "eraser" || tool.tool === "laser") ? "pen" : tool.tool;
+      store.send({ type: "set_tool", color: idx, tool: targetTool });
     });
     swatchesEl.appendChild(el);
   });
@@ -158,6 +177,7 @@ function updateUI() {
     b.classList.toggle("active", b.dataset.eraserMode === view.eraserMode);
   });
   document.getElementById("chk-shape").checked = !!view.shapeAssist;
+  document.getElementById("chk-chalkify").checked = !!view.chalkifySlides;
   document.getElementById("chk-stage-hover").checked = !!view.stageHoverDot;
   const crop = view.crop || { top: 0, bottom: 0, left: 0, right: 0 };
   for (const side of ["top", "bottom", "left", "right"]) {
@@ -182,6 +202,24 @@ function updateUI() {
 function renderThumbnails() {
   pagesList.innerHTML = "";
   const { view } = store;
+
+  // Render clickable Bookmarks jump bar at the top of the Pages drawer
+  if (bookmarksBar) {
+    bookmarksBar.innerHTML = "";
+    const tagged = store.pages
+      .map((pg, idx) => ({ idx, label: pg.bookmark }))
+      .filter(it => !!it.label);
+    bookmarksBar.classList.toggle("hidden", tagged.length === 0);
+    for (const item of tagged) {
+      const chip = document.createElement("button");
+      chip.className = "bm-chip";
+      chip.textContent = `p.${item.idx + 1} · ${item.label}`;
+      chip.title = `Jump to Page ${item.idx + 1}`;
+      chip.addEventListener("click", () => store.send({ type: "page_goto", index: item.idx }));
+      bookmarksBar.appendChild(chip);
+    }
+  }
+
   store.pages.forEach((pg, idx) => {
     const card = document.createElement("div");
     card.className = "thumb-card" + (idx === store.pageIndex ? " active" : "");
@@ -190,7 +228,7 @@ function renderThumbnails() {
     c.width = 220;
     c.height = 165;
     const ctx = c.getContext("2d");
-    renderPageBackground(ctx, 220, 165, view.theme, view.template, null);
+    renderPageBackground(ctx, 220, 165, view.theme, view.template, null, !!view.chalkifySlides);
     const drawThumbStrokes = (strokes) => {
       for (const s of strokes) {
         if (s.tool === "highlighter") drawStroke(ctx, s, view.rotation || 0, 220, 165, view.theme);
@@ -202,7 +240,7 @@ function renderThumbnails() {
     if (pg.backdrop) {
       const img = new Image();
       img.onload = () => {
-        renderPageBackground(ctx, 220, 165, view.theme, view.template, img);
+        renderPageBackground(ctx, 220, 165, view.theme, view.template, img, !!view.chalkifySlides);
         drawThumbStrokes(pg.strokes || []);
       };
       img.src = pg.backdrop;
@@ -215,6 +253,34 @@ function renderThumbnails() {
     lbl.textContent = `Page ${idx + 1}${pg.backdrop ? " · Slide" : ""}`;
     const acts = document.createElement("div");
     acts.className = "thumb-actions";
+
+    const isPinned = store.pinnedPageIndex === idx;
+    const pinBtn = document.createElement("button");
+    pinBtn.className = "mini-btn" + (isPinned ? " pinned" : "");
+    pinBtn.textContent = isPinned ? "Pinned" : "Pin";
+    pinBtn.title = isPinned ? "Unpin reference board" : "Pin on left board in Dual-Board mode";
+    pinBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      store.send({ type: "pin_page", index: idx });
+      if (!isPinned && !store.view.dualBoard) {
+        store.send({ type: "set_view", view: { dualBoard: true } });
+        showToast(`Pinned Page ${idx + 1} in Dual-Board mode`);
+      } else {
+        showToast(isPinned ? "Unpinned reference board" : `Pinned Page ${idx + 1}`);
+      }
+    });
+
+    const bmBtn = document.createElement("button");
+    bmBtn.className = "mini-btn";
+    bmBtn.textContent = "Tag";
+    bmBtn.title = "Set lecture bookmark / PDF TOC heading";
+    bmBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const val = prompt(`Bookmark / section title for Page ${idx + 1} (blank to clear):`, pg.bookmark || "");
+      if (val !== null) {
+        store.send({ type: "set_bookmark", index: idx, label: val.trim() });
+      }
+    });
 
     const dupBtn = document.createElement("button");
     dupBtn.className = "mini-btn";
@@ -233,9 +299,16 @@ function renderThumbnails() {
       store.send({ type: "page_delete", index: idx });
     });
 
-    acts.append(dupBtn, delBtn);
+    acts.append(pinBtn, bmBtn, dupBtn, delBtn);
     foot.append(lbl, acts);
-    card.append(c, foot);
+    card.append(c);
+    if (pg.bookmark) {
+      const bmEl = document.createElement("div");
+      bmEl.className = "thumb-bm";
+      bmEl.textContent = pg.bookmark;
+      card.append(bmEl);
+    }
+    card.append(foot);
     card.addEventListener("click", () => store.send({ type: "page_goto", index: idx }));
     pagesList.appendChild(card);
   });
@@ -403,8 +476,25 @@ document.querySelectorAll("[data-eraser-mode]").forEach(btn => {
 document.getElementById("chk-shape").addEventListener("change", (e) => {
   store.send({ type: "set_view", view: { shapeAssist: e.target.checked } });
 });
+document.getElementById("chk-chalkify").addEventListener("change", (e) => {
+  store.send({ type: "set_view", view: { chalkifySlides: e.target.checked } });
+  showToast(e.target.checked ? "Chalkify slides enabled" : "Original slide colors");
+});
 document.getElementById("chk-stage-hover").addEventListener("change", (e) => {
   store.send({ type: "set_view", view: { stageHoverDot: e.target.checked } });
+});
+if (pinPill) {
+  pinPill.addEventListener("click", () => {
+    store.send({ type: "pin_page", index: null });
+    showToast("Unpinned reference board");
+  });
+}
+document.getElementById("btn-drawer-bookmark").addEventListener("click", () => {
+  const cur = store.page?.bookmark || "";
+  const val = prompt(`Bookmark / section title for Page ${store.pageIndex + 1} (blank to clear):`, cur);
+  if (val !== null) {
+    store.send({ type: "set_bookmark", index: store.pageIndex, label: val.trim() });
+  }
 });
 for (const side of ["top", "bottom", "left", "right"]) {
   const inp = document.getElementById(`crop-${side}`);
@@ -415,10 +505,14 @@ for (const side of ["top", "bottom", "left", "right"]) {
   });
 }
 
-// Export actions
+// Export actions (with optional Page Range)
 function downloadLecturePdf(themeOverride = "") {
   const qs = new URLSearchParams();
   if (themeOverride) qs.set("theme", themeOverride);
+  const fVal = pdfFromInput?.value?.trim();
+  const tVal = pdfToInput?.value?.trim();
+  if (fVal) qs.set("from", fVal);
+  if (tVal) qs.set("to", tVal);
   qs.set("t", String(Date.now()));
   const a = document.createElement("a");
   a.href = `/api/export/pdf?${qs.toString()}`;
@@ -504,6 +598,126 @@ window.addEventListener("drop", (e) => {
   if (e.dataTransfer?.files?.[0]) handleFileImport(e.dataTransfer.files[0]);
 });
 
+// LaTeX snippet modal & ⌘V clipboard paste (images & LaTeX)
+function updateLatexPreview() {
+  if (!latexPreview) return;
+  const tex = (latexInput?.value || "").trim();
+  if (!tex) {
+    latexPreview.innerHTML = '<span style="color:var(--muted);font-size:12px">Preview appears here…</span>';
+    return;
+  }
+  const pal = getTheme(store.view.theme).palette;
+  const col = pal[(store.tool.color || 0) % pal.length];
+  const { svg } = renderTexToSvg(tex, col, 36);
+  latexPreview.innerHTML = svg;
+}
+
+function openLatexModal(initialTex = "") {
+  if (!latexModal) return;
+  closePopovers();
+  latexInput.value = initialTex;
+  latexModal.classList.remove("closed");
+  updateLatexPreview();
+  setTimeout(() => { latexInput.focus(); latexInput.select(); }, 20);
+}
+
+async function commitLatexLayer() {
+  const tex = (latexInput?.value || "").trim();
+  if (!tex) return;
+  try {
+    const { blob, width, height } = await renderTexToPngBlob(tex, "#ffffff", 64);
+    const res = await store.uploadLayer(blob, "equation.png");
+    if (!res.ok) {
+      showToast("Equation upload failed");
+      return;
+    }
+    const boardAspect = Math.max(0.3, board.boardW / Math.max(1, board.boardH));
+    const wNorm = Math.min(0.68, Math.max(0.16, (width / 700)));
+    const hNorm = Math.min(0.45, Math.max(0.05, (wNorm * boardAspect) * (height / Math.max(1, width))));
+    store.send({
+      type: "add_layer",
+      layer: {
+        kind: "latex",
+        tex,
+        src: res.url,
+        color: store.tool.color || 0,
+        x: Math.max(0.05, (1 - wNorm) * 0.5),
+        y: Math.max(0.08, (1 - hNorm) * 0.35),
+        w: wNorm,
+        h: hNorm,
+      },
+    });
+    latexModal.classList.add("closed");
+    showToast("Inserted LaTeX equation — hover to drag/resize");
+  } catch (err) {
+    showToast(`LaTeX render error: ${err.message || err}`);
+  }
+}
+
+document.getElementById("btn-latex")?.addEventListener("click", () => openLatexModal(""));
+document.getElementById("btn-close-latex")?.addEventListener("click", () => latexModal.classList.add("closed"));
+latexModal?.addEventListener("click", (e) => {
+  if (e.target === latexModal) latexModal.classList.add("closed");
+});
+latexInput?.addEventListener("input", updateLatexPreview);
+latexInput?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); commitLatexLayer(); }
+  else if (e.key === "Escape") latexModal.classList.add("closed");
+});
+document.getElementById("btn-insert-latex")?.addEventListener("click", commitLatexLayer);
+
+async function pasteImageBlobAsLayer(blob) {
+  const res = await store.uploadLayer(blob, "pasted.png");
+  if (!res.ok) {
+    showToast(`Paste upload failed: ${res.error || "error"}`);
+    return;
+  }
+  const img = new Image();
+  img.onload = () => {
+    const boardAspect = Math.max(0.3, board.boardW / Math.max(1, board.boardH));
+    const imgAspect = img.naturalWidth / Math.max(1, img.naturalHeight);
+    let wNorm = 0.48;
+    let hNorm = (wNorm * boardAspect) / imgAspect;
+    if (hNorm > 0.55) {
+      hNorm = 0.55;
+      wNorm = (hNorm * imgAspect) / boardAspect;
+    }
+    store.send({
+      type: "add_layer",
+      layer: {
+        kind: "image",
+        src: res.url,
+        x: Math.max(0.05, (1 - wNorm) * 0.5),
+        y: Math.max(0.08, (1 - hNorm) * 0.4),
+        w: Math.min(0.85, Math.max(0.1, wNorm)),
+        h: Math.min(0.85, Math.max(0.08, hNorm)),
+      },
+    });
+    showToast("Pasted image onto board — hover to drag/resize");
+  };
+  img.src = res.url;
+}
+
+window.addEventListener("paste", (e) => {
+  if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+  const items = e.clipboardData?.items || [];
+  for (const it of items) {
+    if (it.type && it.type.startsWith("image/")) {
+      const file = it.getAsFile();
+      if (file) {
+        e.preventDefault();
+        pasteImageBlobAsLayer(file);
+        return;
+      }
+    }
+  }
+  const text = (e.clipboardData?.getData("text/plain") || "").trim();
+  if (text && (text.startsWith("$") || text.includes("\\frac") || text.includes("\\sum") || text.includes("\\int") || text.includes("\\sqrt") || text.includes("\\"))) {
+    e.preventDefault();
+    openLatexModal(text);
+  }
+});
+
 // Shortcuts modal
 document.getElementById("btn-close-shortcuts").addEventListener("click", () => {
   shortcutsModal.classList.add("closed");
@@ -518,6 +732,7 @@ window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     closePopovers();
     shortcutsModal.classList.add("closed");
+    latexModal?.classList.add("closed");
     pagesDrawer.classList.add("closed");
     sessionsDrawer.classList.add("closed");
     return;

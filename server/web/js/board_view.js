@@ -9,6 +9,7 @@ import {
   recognizeShape,
   renderPageBackground,
 } from "./ink_engine.js";
+import { renderTexToSvg } from "./tex_svg.js";
 
 export class BoardView {
   constructor(store, opts = {}) {
@@ -21,6 +22,7 @@ export class BoardView {
     this.livePaneEl = document.getElementById("live-pane");
     this.refTagEl = document.getElementById("ref-tag");
     this.liveTagEl = document.getElementById("live-tag");
+    this.liveLayersEl = document.getElementById("live-layers");
 
     this.ref = {
       bg: document.getElementById("ref-bg"),
@@ -43,6 +45,7 @@ export class BoardView {
     this.dpr = Math.min(window.devicePixelRatio || 1, 2.5);
     this.presentation = this.isStage;
     this._imageCache = new Map();
+    this._texCache = new Map();
     this._localDown = false;
     this._laserKeyHeld = false;
     this._lastRenderedStrokeLen = 0;
@@ -118,23 +121,139 @@ export class BoardView {
     this.renderAll();
   }
 
+  _getTexImage(tex, colorHex) {
+    const key = `${colorHex}|${tex}`;
+    if (this._texCache.has(key)) return this._texCache.get(key);
+    const { svg } = renderTexToSvg(tex, colorHex, 52);
+    const img = new Image();
+    img.onload = () => this.renderBackgrounds();
+    img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    if (this._texCache.size > 120) this._texCache.clear();
+    this._texCache.set(key, img);
+    return img;
+  }
+
+  _drawLayers(ctx, layers, themeName) {
+    if (!layers || !layers.length) return;
+    const theme = getTheme(themeName);
+    for (const ly of layers) {
+      let img = null;
+      if (ly.kind === "latex" && ly.tex) {
+        const col = theme.palette[(ly.color || 0) % theme.palette.length];
+        img = this._getTexImage(ly.tex, col);
+      } else if (ly.src) {
+        img = this._getBackdropImage(ly.src);
+      }
+      if (img && img.complete && img.naturalWidth > 0) {
+        const x = (ly.x || 0) * this.boardW;
+        const y = (ly.y || 0) * this.boardH;
+        const w = (ly.w || 0.35) * this.boardW;
+        const h = (ly.h || 0.2) * this.boardH;
+        ctx.save();
+        ctx.drawImage(img, x, y, w, h);
+        ctx.restore();
+      }
+    }
+  }
+
+  _syncLayerHandles() {
+    if (!this.liveLayersEl || this.isStage) return;
+    const layers = this.store.page?.layers || [];
+    this.liveLayersEl.innerHTML = "";
+    if (!layers.length) return;
+
+    for (const ly of layers) {
+      const box = document.createElement("div");
+      box.className = "layer-box";
+      box.style.left = `${(ly.x || 0) * 100}%`;
+      box.style.top = `${(ly.y || 0) * 100}%`;
+      box.style.width = `${(ly.w || 0.35) * 100}%`;
+      box.style.height = `${(ly.h || 0.2) * 100}%`;
+
+      const del = document.createElement("button");
+      del.className = "layer-del";
+      del.title = "Remove snippet";
+      del.textContent = "×";
+      del.addEventListener("pointerdown", (e) => e.stopPropagation());
+      del.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.store.send({ type: "delete_layer", id: ly.id });
+      });
+
+      const grip = document.createElement("div");
+      grip.className = "layer-resize";
+      grip.title = "Drag to resize";
+
+      const startTransform = (mode, startEv) => {
+        startEv.stopPropagation();
+        startEv.preventDefault();
+        const startX = startEv.clientX;
+        const startY = startEv.clientY;
+        const orig = { x: ly.x || 0, y: ly.y || 0, w: ly.w || 0.35, h: ly.h || 0.2 };
+        const aspect = orig.w / Math.max(0.02, orig.h);
+        let cur = { ...orig };
+
+        const onMove = (ev) => {
+          const dx = (ev.clientX - startX) / Math.max(1, this.boardW);
+          const dy = (ev.clientY - startY) / Math.max(1, this.boardH);
+          if (mode === "move") {
+            cur.x = Math.max(-0.1, Math.min(0.95, orig.x + dx));
+            cur.y = Math.max(-0.1, Math.min(0.95, orig.y + dy));
+          } else {
+            cur.w = Math.max(0.06, Math.min(0.96, orig.w + dx));
+            cur.h = Math.max(0.04, Math.min(0.96, cur.w / aspect));
+          }
+          box.style.left = `${cur.x * 100}%`;
+          box.style.top = `${cur.y * 100}%`;
+          box.style.width = `${cur.w * 100}%`;
+          box.style.height = `${cur.h * 100}%`;
+          ly.x = cur.x; ly.y = cur.y; ly.w = cur.w; ly.h = cur.h;
+          this.renderBackgrounds();
+        };
+        const onUp = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          this.store.send({ type: "update_layer", id: ly.id, patch: cur });
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+      };
+
+      box.addEventListener("pointerdown", (e) => startTransform("move", e));
+      grip.addEventListener("pointerdown", (e) => startTransform("resize", e));
+
+      box.append(del, grip);
+      this.liveLayersEl.appendChild(box);
+    }
+  }
+
   renderBackgrounds() {
-    const { theme, template } = this.store.view;
+    const { theme, template, chalkifySlides } = this.store.view;
     const liveImg = this._getBackdropImage(this.store.page?.backdrop);
-    renderPageBackground(this.live.bgCtx, this.boardW, this.boardH, theme, template, liveImg);
+    renderPageBackground(this.live.bgCtx, this.boardW, this.boardH, theme, template, liveImg, !!chalkifySlides);
+    this._drawLayers(this.live.bgCtx, this.store.page?.layers, theme);
 
     if (this.isDualVisible()) {
       const refPage = this.store.prevPage;
       const refImg = this._getBackdropImage(refPage?.backdrop);
-      renderPageBackground(this.ref.bgCtx, this.boardW, this.boardH, theme, template, refImg);
+      renderPageBackground(this.ref.bgCtx, this.boardW, this.boardH, theme, template, refImg, !!chalkifySlides);
+      this._drawLayers(this.ref.bgCtx, refPage?.layers, theme);
       if (this.refTagEl) {
-        this.refTagEl.textContent = refPage
-          ? `Previous · Page ${this.store.pageIndex}`
-          : "Previous · Blank";
+        const leftIdx = this.store.leftPageIndex;
+        const isPinned = this.store.pinnedPageIndex !== null && leftIdx === this.store.pinnedPageIndex;
+        if (!refPage || leftIdx === null || leftIdx === undefined) {
+          this.refTagEl.textContent = "Previous · Blank";
+        } else {
+          const bm = refPage.bookmark ? ` · ${refPage.bookmark}` : "";
+          this.refTagEl.textContent = isPinned
+            ? `Pinned · Page ${leftIdx + 1}${bm}`
+            : `Previous · Page ${leftIdx + 1}${bm}`;
+        }
       }
     }
     if (this.liveTagEl) {
-      this.liveTagEl.textContent = `Live · Page ${this.store.pageIndex + 1}`;
+      const bm = this.store.page?.bookmark ? ` · ${this.store.page.bookmark}` : "";
+      this.liveTagEl.textContent = `Live · Page ${this.store.pageIndex + 1}${bm}`;
     }
   }
 
@@ -175,6 +294,7 @@ export class BoardView {
   renderAll() {
     this.renderBackgrounds();
     this.renderInk();
+    this._syncLayerHandles();
   }
 
   animateSlide(dir) {
@@ -351,7 +471,8 @@ export class BoardView {
       canvas.setPointerCapture(e.pointerId);
       const rect = canvas.getBoundingClientRect();
       const [nx, ny] = boardToNorm(e.clientX - rect.left, e.clientY - rect.top, this.store.view.rotation || 0, this.boardW, this.boardH);
-      if (this._laserKeyHeld) {
+      if (this._laserKeyHeld || this.store.tool.tool === "laser") {
+        this._localDown = true;
         this.store.send({ type: "local_pen", phase: "near", x: nx, y: ny, laser: true });
         return;
       }
@@ -370,7 +491,7 @@ export class BoardView {
     canvas.addEventListener("pointermove", (e) => {
       const rect = canvas.getBoundingClientRect();
       const [nx, ny] = boardToNorm(e.clientX - rect.left, e.clientY - rect.top, this.store.view.rotation || 0, this.boardW, this.boardH);
-      if (this._laserKeyHeld || e.buttons === 2) {
+      if (this._laserKeyHeld || e.buttons === 2 || this.store.tool.tool === "laser") {
         this.store.send({ type: "local_pen", phase: "near", x: nx, y: ny, laser: true });
         return;
       }
@@ -389,6 +510,7 @@ export class BoardView {
     const endLocal = () => {
       if (!this._localDown) return;
       this._localDown = false;
+      if (this.store.tool.tool === "laser") return;
       this.store.send({ type: "local_pen", phase: "up" });
     };
     canvas.addEventListener("pointerup", endLocal);

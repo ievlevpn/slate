@@ -468,17 +468,52 @@ class SlateServer:
                 await self._send_json(writer, 200, {"ok": True})
                 return
 
-        # REST API: Direct vector PDF export (active theme or ?theme=paper print-friendly)
+        # REST API: Direct vector PDF export (active theme or ?theme=paper, optional ?from=1&to=10)
         if path == "/api/export/pdf" and method in ("GET", "HEAD"):
             theme_param = (query.get("theme") or [""])[0]
             theme_override = theme_param if theme_param in ("slate", "chalkboard", "midnight", "paper") else None
-            pdf_bytes = export_board_to_pdf(self.board, store=self.store, theme_override=theme_override)
+            def _opt_int(name: str) -> int | None:
+                raw = (query.get(name) or [""])[0].strip()
+                if not raw:
+                    return None
+                try:
+                    return int(raw)
+                except ValueError:
+                    return None
+            p_from = _opt_int("from")
+            p_to = _opt_int("to")
+            pdf_bytes = export_board_to_pdf(
+                self.board,
+                store=self.store,
+                theme_override=theme_override,
+                page_start=p_from,
+                page_end=p_to,
+            )
             safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "-", self.board.title).strip("-") or "slate-lecture"
+            range_tag = ""
+            if p_from is not None or p_to is not None:
+                f_n = max(1, p_from or 1)
+                t_n = min(len(self.board.pages), p_to or len(self.board.pages))
+                range_tag = f"-pp{f_n}-{t_n}"
             suffix = "-paper" if theme_override == "paper" else ""
-            disp = f'attachment; filename="{safe_name}{suffix}.pdf"'
+            disp = f'attachment; filename="{safe_name}{range_tag}{suffix}.pdf"'
             await self._send_http(
                 writer, 200, "application/pdf", pdf_bytes, head_only=head_only, extra_headers={"Content-Disposition": disp}
             )
+            return
+
+        # REST API: Upload pasted image or rendered LaTeX snippet asset (does not replace slide backdrop)
+        if path == "/api/upload-layer" and method == "POST":
+            if not body:
+                await self._send_json(writer, 400, {"error": "Empty upload"})
+                return
+            fname = headers.get("x-filename", "snippet.png")
+            ext = Path(fname).suffix.lstrip(".") or "png"
+            if self.store is None:
+                await self._send_json(writer, 400, {"error": "Asset storage unavailable"})
+                return
+            asset_name = self.store.save_asset(body, ext)
+            await self._send_json(writer, 200, {"ok": True, "url": f"/api/assets/{asset_name}"})
             return
 
         # REST API: Slide image upload & PDF deck import
@@ -755,6 +790,22 @@ class SlateServer:
         elif kind == "clear_backdrop":
             await self.broadcast(self.board.set_page_backdrop(None))
             await self._sync_backdrop_to_device()
+        elif kind == "pin_page":
+            idx = cmd.get("index")
+            await self.broadcast(self.board.pin_page(None if idx is None else int(idx)))
+        elif kind == "set_bookmark":
+            idx = cmd.get("index")
+            await self.broadcast(
+                self.board.set_page_bookmark(None if idx is None else int(idx), cmd.get("label"))
+            )
+        elif kind == "add_layer":
+            await self.broadcast(self.board.add_layer(cmd.get("layer") or {}))
+        elif kind == "update_layer":
+            lid = int(cmd.get("id", -1))
+            await self.broadcast(self.board.update_layer(lid, cmd.get("patch") or {}))
+        elif kind == "delete_layer":
+            lid = int(cmd.get("id", -1))
+            await self.broadcast(self.board.delete_layer(lid))
         elif kind == "snap_stroke":
             sid = int(cmd.get("id", 0))
             pts = cmd.get("points") or []

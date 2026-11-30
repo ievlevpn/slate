@@ -219,6 +219,7 @@ enum class BtnAction {
     ToolHighlighter,
     ToolEraser,
     ToolLasso,
+    ToolLaser,
     Color0,
     Color1,
     Color2,
@@ -614,8 +615,8 @@ private:
 
     void syncWetInkTool() {
         if (!wet_) return;
-        // Pause hardware black wet-ink whenever using Highlighter, Eraser, Lasso, rubber end, or side button
-        const bool wantPen = (tool_ != 1 && tool_ != 2 && tool_ != 5) && !penEraserNear_ && !penButtonNear_;
+        // Pause hardware black wet-ink whenever using Highlighter, Eraser, Lasso, Laser, rubber end, or side button
+        const bool wantPen = (tool_ != 1 && tool_ != 2 && tool_ != 5 && tool_ != 6) && !penEraserNear_ && !penButtonNear_;
         wet_->setMode(wantPen ? WetInk::Mode::Pen : WetInk::Mode::Paused);
         float t = width_ * 1.25f;
         if (tool_ == 3) t *= 1.55f;
@@ -748,10 +749,10 @@ private:
 
         // Clean icon-only buttons fit comfortably on 1860px (B&W), 1986px (Colorsoft), and Landscape
         const bool wide = (W >= 2200);
-        const int gap = wide ? 10 : 7;
-        const int iconW = wide ? 76 : 62;
-        const int swW = wide ? 58 : 48;
-        const int pgW = wide ? 96 : 82;
+        const int gap = wide ? 9 : 6;
+        const int iconW = wide ? 72 : 58;
+        const int swW = wide ? 56 : 46;
+        const int pgW = wide ? 96 : 78;
 
         std::vector<std::pair<int, BtnAction>> leftGroup = {
             {iconW, BtnAction::ToolPen},
@@ -760,6 +761,7 @@ private:
             {iconW, BtnAction::ToolHighlighter},
             {iconW, BtnAction::ToolEraser},
             {iconW, BtnAction::ToolLasso},
+            {iconW, BtnAction::ToolLaser},
             {10, BtnAction::CloseApp},  // spacer sentinel (action ignored when w == 10)
             {swW, BtnAction::Color0},
             {swW, BtnAction::Color1},
@@ -957,6 +959,7 @@ private:
             else if (b.action == BtnAction::ToolMarker) active = (tool_ == 3);
             else if (b.action == BtnAction::ToolPencil) active = (tool_ == 4);
             else if (b.action == BtnAction::ToolLasso) active = (tool_ == 5);
+            else if (b.action == BtnAction::ToolLaser) active = (tool_ == 6);
             else if (b.action == BtnAction::MoreMenu) active = moreOpen_;
             else if (b.action >= BtnAction::Color0 && b.action <= BtnAction::Color4) {
                 swatchIdx = static_cast<int>(b.action) - static_cast<int>(BtnAction::Color0);
@@ -1005,6 +1008,7 @@ private:
                 case BtnAction::ToolHighlighter: icon = IconKind::Highlighter; break;
                 case BtnAction::ToolEraser: icon = IconKind::Eraser; break;
                 case BtnAction::ToolLasso: icon = IconKind::Lasso; break;
+                case BtnAction::ToolLaser: icon = IconKind::Laser; break;
                 case BtnAction::CycleTemplate:
                     icon = (templateId_ == 0) ? IconKind::TemplateBlank
                          : (templateId_ == 1) ? IconKind::TemplateRuled
@@ -1333,12 +1337,13 @@ private:
                 case BtnAction::ToolMarker: selectTool(3); break;
                 case BtnAction::ToolPencil: selectTool(4); break;
                 case BtnAction::ToolLasso: selectTool(5); break;
+                case BtnAction::ToolLaser: selectTool(6); break;
                 case BtnAction::Color0:
                 case BtnAction::Color1:
                 case BtnAction::Color2:
                 case BtnAction::Color3:
                 case BtnAction::Color4:
-                    if (tool_ == 2 || tool_ == 5) selectTool(0);
+                    if (tool_ == 2 || tool_ == 5 || tool_ == 6) selectTool(0);
                     color_ = static_cast<uint8_t>(static_cast<int>(b.action) - static_cast<int>(BtnAction::Color0));
                     saveToolMemory();
                     break;
@@ -1367,7 +1372,7 @@ private:
                 default: return;
             }
             syncWetInkTool();
-            if (tool_ < 5) {
+            if (tool_ != 5) {
                 client_->enqueue(wire::encodeSetTool(tool_, color_, width_));
             }
             redrawToolbar(RefreshMode::FastUi);
@@ -1654,6 +1659,18 @@ private:
         const float nx = W > 1 ? static_cast<float>(e.pos.x) / (W - 1) : 0.0f;
         const float ny = ch > 1 ? static_cast<float>(std::max(0, e.pos.y - kToolbarH)) / (ch - 1) : 0.0f;
         const float np = map_.maxPressure > 0 ? static_cast<float>(e.pressure) / map_.maxPressure : 0.65f;
+
+        // Dedicated Laser Pointer tool: glides red laser on Zoom (hover OR touch) without marking e-ink!
+        if (tool_ == 6 && !e.eraser) {
+            if (e.type == PenEvent::Type::Leave) {
+                penTouching_ = false;
+                client_->enqueue(wire::encodePen(MsgType::PenLeave, nx, ny, 0.0, 0, static_cast<uint64_t>(e.t_ms)));
+            } else {
+                penTouching_ = (e.type == PenEvent::Type::Down || e.type == PenEvent::Type::Move);
+                client_->enqueue(wire::encodePen(MsgType::PenNear, nx, ny, 0.0, kFlagButton, static_cast<uint64_t>(e.t_ms)));
+            }
+            return;
+        }
 
         // Lasso tool stays local until a drag finishes (then sends MOVE_STROKES), unless rubber eraser is used
         if (tool_ == 5 && !e.eraser && !(e.type == PenEvent::Type::Near && e.button)) {

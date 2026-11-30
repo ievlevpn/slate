@@ -19,6 +19,68 @@ from .image_utils import decode_png_rgb as _decode_png_rgb
 from .model import BoardState
 from .storage import SessionStore
 
+
+def _pdf_str(text: str) -> bytes:
+    """Encode a PDF string literal (UTF-16BE with BOM if non-ASCII, else escaped ASCII)."""
+    if all(32 <= ord(c) <= 126 for c in text):
+        esc = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        return f"({esc})".encode("ascii")
+    raw = b"\xfe\xff" + text.encode("utf-16-be")
+    return b"<" + raw.hex().encode("ascii") + b">"
+
+
+def _chalkify_rgb(rgb: bytes, bg_rgb: tuple[float, float, float]) -> bytes:
+    """Invert white-paper slides to blend seamlessly onto a dark blackboard while preserving hue."""
+    bg_r = int(round(bg_rgb[0] * 255))
+    bg_g = int(round(bg_rgb[1] * 255))
+    bg_b = int(round(bg_rgb[2] * 255))
+    mv = memoryview(rgb)
+    out = bytearray(len(rgb))
+    for i in range(0, len(rgb), 3):
+        r, g, b = mv[i], mv[i + 1], mv[i + 2]
+        lum = (77 * r + 150 * g + 29 * b) >> 8
+        inv_lum = 255 - lum
+        # Hue-preserving luminance inversion (black -> white, white -> 0, colors keep hue)
+        delta = inv_lum - lum
+        nr = max(0, min(255, r + delta))
+        ng = max(0, min(255, g + delta))
+        nb = max(0, min(255, b + delta))
+        # Screen-blend gently onto dark theme background
+        out[i] = min(255, bg_r + ((nr * (255 - bg_r)) >> 8))
+        out[i + 1] = min(255, bg_g + ((ng * (255 - bg_g)) >> 8))
+        out[i + 2] = min(255, bg_b + ((nb * (255 - bg_b)) >> 8))
+    return bytes(out)
+
+
+def _tint_latex_png_rgb(
+    data: bytes, tint_rgb: tuple[float, float, float], bg_rgb: tuple[float, float, float]
+) -> tuple[int, int, bytes] | None:
+    """Decode an RGBA LaTeX snippet PNG, tinting its ink to the active PDF theme color."""
+    if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    # Decode onto black & white to recover exact alpha mask cleanly, or tint directly via RGBA
+    dec_white = _decode_png_rgb(data, (1.0, 1.0, 1.0))
+    dec_black = _decode_png_rgb(data, (0.0, 0.0, 0.0))
+    if not dec_white or not dec_black:
+        return None
+    w, h, w_rgb = dec_white
+    _, _, b_rgb = dec_black
+    tr = int(round(tint_rgb[0] * 255))
+    tg = int(round(tint_rgb[1] * 255))
+    tb = int(round(tint_rgb[2] * 255))
+    br = int(round(bg_rgb[0] * 255))
+    bg = int(round(bg_rgb[1] * 255))
+    bb = int(round(bg_rgb[2] * 255))
+    out = bytearray(len(w_rgb))
+    for i in range(0, len(w_rgb), 3):
+        # alpha = 255 - (white_comp - black_comp)
+        a = max(0, min(255, 255 - (w_rgb[i] - b_rgb[i])))
+        inv = 255 - a
+        out[i] = (tr * a + br * inv) // 255
+        out[i + 1] = (tg * a + bg * inv) // 255
+        out[i + 2] = (tb * a + bb * inv) // 255
+    return w, h, bytes(out)
+
 # Mirror ink_engine.js curated themes (0..1 RGB floats)
 PDF_THEMES: dict[str, dict[str, Any]] = {
     "slate": {
@@ -125,12 +187,20 @@ def export_board_to_pdf(
     board: BoardState,
     store: SessionStore | None = None,
     theme_override: str | None = None,
+    page_start: int | None = None,
+    page_end: int | None = None,
 ) -> bytes:
-    """Serialize all pages of `board` into a self-contained vector PDF 1.4 byte buffer."""
+    """Serialize selected pages of `board` into a self-contained vector PDF 1.4 byte buffer."""
     theme_name = theme_override if theme_override in PDF_THEMES else board.view.get("theme", "slate")
     theme = PDF_THEMES.get(theme_name, PDF_THEMES["slate"])
     rotation = int(board.view.get("rotation", 0)) % 4
     template = board.view.get("template", "blank")
+    chalkify = bool(board.view.get("chalkifySlides", False)) and (theme_name != "paper")
+
+    total_pages = len(board.pages)
+    start_idx = max(0, min(total_pages - 1, (page_start - 1) if page_start is not None else 0))
+    end_idx = max(start_idx, min(total_pages - 1, (page_end - 1) if page_end is not None else (total_pages - 1)))
+    selected_pages = list(enumerate(board.pages))[start_idx : end_idx + 1]
 
     dw = max(1, int(board.device.get("width", 1860)))
     dh = max(1, int(board.device.get("height", 2480)))
@@ -160,13 +230,24 @@ def export_board_to_pdf(
     )
     gs_pencil_id = add_obj(b"<< /Type /ExtGState /CA 0.82 /ca 0.82 >>")
 
-    asset_xobj_cache: dict[str, tuple[int, int, int]] = {}  # url -> (obj_id, img_w, img_h)
+    asset_xobj_cache: dict[tuple[str, str], tuple[int, int, int]] = {}  # (url, variant) -> (obj_id, img_w, img_h)
 
-    def get_backdrop_xobj(url: str | None) -> tuple[int, int, int] | None:
+    def get_image_xobj(
+        url: str | None,
+        *,
+        do_chalkify: bool = False,
+        latex_tint: tuple[float, float, float] | None = None,
+    ) -> tuple[int, int, int] | None:
         if not url or store is None:
             return None
-        if url in asset_xobj_cache:
-            return asset_xobj_cache[url]
+        variant = (
+            f"tex-{latex_tint[0]:.2f}-{latex_tint[1]:.2f}-{latex_tint[2]:.2f}"
+            if latex_tint is not None
+            else ("chalk" if do_chalkify else "raw")
+        )
+        key = (url, variant)
+        if key in asset_xobj_cache:
+            return asset_xobj_cache[key]
         prefix = "/api/assets/"
         if not url.startswith(prefix):
             return None
@@ -174,7 +255,7 @@ def export_board_to_pdf(
         if res is None:
             return None
         data, mime = res
-        if mime == "image/jpeg":
+        if mime == "image/jpeg" and not do_chalkify and latex_tint is None:
             sz = _parse_jpeg_size(data)
             if not sz:
                 return None
@@ -184,37 +265,42 @@ def export_board_to_pdf(
                 f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {len(data)} >>\nstream\n"
             ).encode("ascii")
             oid = add_obj(hdr + data + b"\nendstream")
-            asset_xobj_cache[url] = (oid, iw, ih)
-            return asset_xobj_cache[url]
+            asset_xobj_cache[key] = (oid, iw, ih)
+            return asset_xobj_cache[key]
         if mime == "image/png":
-            decoded = _decode_png_rgb(data, theme["bg"])
+            if latex_tint is not None:
+                decoded = _tint_latex_png_rgb(data, latex_tint, theme["bg"])
+            else:
+                decoded = _decode_png_rgb(data, (1.0, 1.0, 1.0) if do_chalkify else theme["bg"])
             if not decoded:
                 return None
             iw, ih, rgb = decoded
+            if do_chalkify:
+                rgb = _chalkify_rgb(rgb, theme["bg"])
             comp = zlib.compress(rgb, level=6)
             hdr = (
                 f"<< /Type /XObject /Subtype /Image /Width {iw} /Height {ih} "
                 f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {len(comp)} >>\nstream\n"
             ).encode("ascii")
             oid = add_obj(hdr + comp + b"\nendstream")
-            asset_xobj_cache[url] = (oid, iw, ih)
-            return asset_xobj_cache[url]
+            asset_xobj_cache[key] = (oid, iw, ih)
+            return asset_xobj_cache[key]
         return None
 
     page_ids: list[int] = []
-    total_pages = len(board.pages)
+    bookmark_entries: list[tuple[str, int]] = []  # (title, page_obj_id)
     bg = theme["bg"]
     gr = theme["grid"]
     pn = theme["page_num"]
     pal = theme["palette"]
 
-    for p_idx, page in enumerate(board.pages):
+    for p_idx, page in selected_pages:
         ops: list[str] = []
         # Background fill
         ops.append(f"{bg[0]:.3f} {bg[1]:.3f} {bg[2]:.3f} rg 0 0 {page_w:.2f} {page_h:.2f} re f")
 
         xobj_entries: list[str] = []
-        bd = get_backdrop_xobj(page.backdrop)
+        bd = get_image_xobj(page.backdrop, do_chalkify=chalkify)
         if bd is not None:
             oid, iw, ih = bd
             scale = min(page_w / iw, page_h / ih)
@@ -250,6 +336,25 @@ def export_board_to_pdf(
                         x += step
                     y += step
             ops.append("Q")
+
+        # Pasted image & LaTeX snippet layers (underneath annotations so you can mark over them!)
+        for li, ly in enumerate(page.layers or [], start=1):
+            src = ly.get("src")
+            if not src:
+                continue
+            is_tex = ly.get("kind") == "latex"
+            tint = pal[int(ly.get("color", 0)) % len(pal)] if is_tex else None
+            limg = get_image_xobj(src, do_chalkify=False, latex_tint=tint)
+            if limg is None:
+                continue
+            oid, _, _ = limg
+            lx = float(ly.get("x", 0.15)) * page_w
+            lw = float(ly.get("w", 0.40)) * page_w
+            lh = float(ly.get("h", 0.20)) * page_h
+            ly_pdf = page_h - (float(ly.get("y", 0.15)) * page_h + lh)
+            im_name = f"/ImL{li}"
+            xobj_entries.append(f"{im_name} {oid} 0 R")
+            ops.append(f"q {lw:.2f} 0 0 {lh:.2f} {lx:.2f} {ly_pdf:.2f} cm {im_name} Do Q")
 
         # Layered strokes: Pass 1 highlighters beneath ink, Pass 2 pen/marker/pencil on top
         ordered = [s for s in page.strokes if s.get("tool") == "highlighter"] + [
@@ -299,10 +404,30 @@ def export_board_to_pdf(
             f"{xobj_dict} >> "
             f"/Contents {content_id} 0 R >>"
         ).encode("ascii")
-        page_ids.append(add_obj(page_dict))
+        pid = add_obj(page_dict)
+        page_ids.append(pid)
+        if page.bookmark:
+            bookmark_entries.append((page.bookmark, pid))
 
     kids = " ".join(f"{pid} 0 R" for pid in page_ids)
-    objects[catalog_id - 1] = f"<< /Type /Catalog /Pages {pages_id} 0 R >>".encode("ascii")
+    catalog_extra = ""
+    if bookmark_entries:
+        outlines_root_id = add_obj(b"")
+        item_ids = [add_obj(b"") for _ in bookmark_entries]
+        for idx, ((bm_title, target_pid), item_id) in enumerate(zip(bookmark_entries, item_ids)):
+            prev_ref = f" /Prev {item_ids[idx - 1]} 0 R" if idx > 0 else ""
+            next_ref = f" /Next {item_ids[idx + 1]} 0 R" if idx + 1 < len(item_ids) else ""
+            objects[item_id - 1] = (
+                b"<< /Title "
+                + _pdf_str(bm_title)
+                + f" /Parent {outlines_root_id} 0 R{prev_ref}{next_ref} /Dest [{target_pid} 0 R /Fit] >>".encode("ascii")
+            )
+        objects[outlines_root_id - 1] = (
+            f"<< /Type /Outlines /First {item_ids[0]} 0 R /Last {item_ids[-1]} 0 R /Count {len(item_ids)} >>"
+        ).encode("ascii")
+        catalog_extra = f" /Outlines {outlines_root_id} 0 R /PageMode /UseOutlines"
+
+    objects[catalog_id - 1] = f"<< /Type /Catalog /Pages {pages_id} 0 R{catalog_extra} >>".encode("ascii")
     objects[pages_id - 1] = f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("ascii")
 
     # Assemble PDF with accurate xref table

@@ -375,6 +375,19 @@ void CanvasGfx::drawIcon(Rect r, IconKind kind, RGB fg, RGB bg) {
             line(-2, 5, -5, 8, 1.0f, fg);
             break;
         }
+        case IconKind::Laser: {
+            // Glowing pointer dot + radiating rays
+            fillCircle(cx, cy, std::max(3, u * 3), fg);
+            line(0, -8, 0, -5, 1.0f, fg);
+            line(0, 5, 0, 8, 1.0f, fg);
+            line(-8, 0, -5, 0, 1.0f, fg);
+            line(5, 0, 8, 0, 1.0f, fg);
+            line(-6, -6, -4, -4, 0.9f, fg);
+            line(4, 4, 6, 6, 0.9f, fg);
+            line(-6, 6, -4, 4, 0.9f, fg);
+            line(4, -4, 6, -6, 0.9f, fg);
+            break;
+        }
         case IconKind::More: {
             // Three crisp horizontal dots (...)
             for (int dx : {-5, 0, 5}) fillCircle(cx + dx * u, cy, std::max(2, u * 3 / 2), fg);
