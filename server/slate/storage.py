@@ -125,3 +125,46 @@ class SessionStore:
             "gif": "image/gif",
         }.get(ext, "application/octet-stream")
         return path.read_bytes(), mime
+
+    def prune_unused_assets(
+        self,
+        extra_urls: set[str] | None = None,
+        min_age_sec: float = 60.0,
+    ) -> int:
+        """Delete orphaned slide/layer assets no longer referenced by any saved session."""
+        referenced: set[str] = set()
+        prefix = "/api/assets/"
+
+        def _collect_url(u: Any) -> None:
+            if isinstance(u, str) and u.startswith(prefix):
+                referenced.add(u[len(prefix) :])
+
+        for u in extra_urls or ():
+            _collect_url(u)
+
+        for spath in self.sessions_dir.glob("*.json"):
+            try:
+                raw = json.loads(spath.read_text("utf-8"))
+            except (OSError, json.JSONDecodeError):
+                # Never prune if a session file is unreadable/corrupt
+                return 0
+            for pg in raw.get("pages") or []:
+                _collect_url(pg.get("backdrop"))
+                for ly in pg.get("layers") or []:
+                    _collect_url(ly.get("src"))
+
+        now = time.time()
+        removed = 0
+        for apath in self.assets_dir.iterdir():
+            if not apath.is_file() or apath.name.endswith(".tmp"):
+                continue
+            if apath.name in referenced:
+                continue
+            try:
+                if min_age_sec > 0 and (now - apath.stat().st_mtime) < min_age_sec:
+                    continue
+                apath.unlink()
+                removed += 1
+            except OSError:
+                continue
+        return removed

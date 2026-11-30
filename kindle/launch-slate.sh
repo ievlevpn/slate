@@ -11,10 +11,20 @@ set -eu
 
 DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 SRC_BIN="$DIR/slate-kindle"
-# /mnt/us is mounted noexec on Kindle (fuse.fsp); stage binary in /tmp to execute.
+# /mnt/us is mounted noexec on Kindle (fuse.fsp); stage binary in /tmp to execute,
+# and always remove the staged copy on exit so zero bytes remain in /tmp RAM.
 BIN="/tmp/slate-kindle"
 cp "$SRC_BIN" "$BIN"
 chmod 755 "$BIN"
+CHILD_PID=""
+cleanup() {
+    if [ -n "$CHILD_PID" ]; then
+        kill -TERM "$CHILD_PID" 2>/dev/null || true
+        wait "$CHILD_PID" 2>/dev/null || true
+    fi
+    rm -f "$BIN"
+}
+trap cleanup EXIT INT TERM HUP
 
 # Needed for native X11 app when launched over SSH
 export DISPLAY="${DISPLAY:-:0.0}"
@@ -43,7 +53,12 @@ fi
 
 # On Scribe Colorsoft lockdown, outbound networking requires group 4242 via chpst.
 if command -v chpst >/dev/null 2>&1; then
-    exec chpst -u 0:4242 "$BIN" "$TARGET" "$@"
+    chpst -u 0:4242 "$BIN" "$TARGET" "$@" &
 else
-    exec "$BIN" "$TARGET" "$@"
+    "$BIN" "$TARGET" "$@" &
 fi
+CHILD_PID=$!
+wait "$CHILD_PID"
+RC=$?
+CHILD_PID=""
+exit "$RC"

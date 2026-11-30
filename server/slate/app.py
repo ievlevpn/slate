@@ -148,11 +148,23 @@ class SlateServer:
         self._log(f"Slate Presenter Studio:  http://{self.http_host}:{self.http_port}/")
         self._log(f"Slate Audience Stage:    http://{self.http_host}:{self.http_port}/stage")
 
+    def _active_asset_urls(self) -> set[str]:
+        urls: set[str] = set()
+        for p in self.board.pages:
+            if p.backdrop:
+                urls.add(p.backdrop)
+            for ly in p.layers:
+                if ly.get("src"):
+                    urls.add(str(ly["src"]))
+        return urls
+
     async def stop(self) -> None:
         if self._save_task is not None:
             self._save_task.cancel()
         if self.board.dirty:
             self._save_now()
+        if self.store is not None:
+            self.store.prune_unused_assets(extra_urls=self._active_asset_urls(), min_age_sec=60.0)
         for client in list(self.ws_clients):
             await client.close()
         self.ws_clients.clear()
@@ -465,6 +477,7 @@ class SlateServer:
                         self._save_now()
                     await self.broadcast([self.board.snapshot()])
                     await self._sync_page_to_device()
+                self.store.prune_unused_assets(extra_urls=self._active_asset_urls(), min_age_sec=0.0)
                 await self._send_json(writer, 200, {"ok": True})
                 return
 

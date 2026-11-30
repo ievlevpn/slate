@@ -1417,6 +1417,14 @@ private:
         }
 
         const size_t safeCount = std::max<size_t>(1, std::min<size_t>(pageCnt, 2000));
+        const size_t prevIdx = pageIndex_;
+        if (prevIdx < pages_.size() && prevIdx != std::min<size_t>(pageIdx, safeCount - 1)) {
+            // Release off-screen page strokes immediately so Kindle RAM stays O(1 page)
+            // even across 200+ page semester files (server re-hydrates on page switch).
+            std::vector<LocalStroke>().swap(pages_[prevIdx].strokes);
+            std::vector<UndoEntry>().swap(pages_[prevIdx].undoStack);
+            std::vector<UndoEntry>().swap(pages_[prevIdx].redoStack);
+        }
         pages_.resize(safeCount);
         pageIndex_ = std::min<size_t>(pageIdx, pages_.size() - 1);
         pages_[pageIndex_].strokes = std::move(hydrated);
@@ -1441,7 +1449,7 @@ private:
     void applySyncBackdrop(const std::vector<uint8_t>& buf) {
         if (buf.size() < 5) {
             const bool had = !backdropRgb_.empty();
-            backdropRgb_.clear();
+            std::vector<uint8_t>().swap(backdropRgb_);
             backdropW_ = backdropH_ = 0;
             if (had) redrawCanvas(RefreshMode::Quality);
             return;

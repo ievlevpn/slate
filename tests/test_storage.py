@@ -182,6 +182,28 @@ class StorageAndPdfTests(unittest.TestCase):
                 pngs = render_pdf_to_pngs(ranged_pdf, dpi=72)
                 self.assertEqual(len(pngs), 2)
 
+    def test_orphan_asset_garbage_collection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp))
+            kept = store.save_asset(b"\x89PNG\r\n\x1a\nkept-slide", "png")
+            layer = store.save_asset(b"\x89PNG\r\n\x1a\nkept-layer", "png")
+            orphan = store.save_asset(b"\x89PNG\r\n\x1a\nold-orphan", "png")
+
+            b = BoardState(session_id="lec-gc", title="GC Test")
+            b.set_page_backdrop(f"/api/assets/{kept}")
+            b.add_layer({"kind": "image", "src": f"/api/assets/{layer}", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2})
+            store.save_session(b.to_storage())
+
+            removed = store.prune_unused_assets(min_age_sec=0.0)
+            self.assertEqual(removed, 1)
+            self.assertIsNotNone(store.read_asset(kept))
+            self.assertIsNotNone(store.read_asset(layer))
+            self.assertIsNone(store.read_asset(orphan))
+
+            # Deleting the session allows remaining assets to be collected cleanly
+            store.delete_session("lec-gc")
+            self.assertEqual(store.prune_unused_assets(min_age_sec=0.0), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
