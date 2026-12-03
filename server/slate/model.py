@@ -35,10 +35,38 @@ def _dist_point_to_segment_sq(
     return (px - cx) ** 2 + (py - cy) ** 2
 
 
-def _stroke_hit_test(stroke: dict[str, Any], x: float, y: float, radius: float) -> bool:
+def _stroke_bbox(stroke: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    pts = stroke.get("points") or []
+    if not pts:
+        return None
+    min_x = max_x = pts[0][0]
+    min_y = max_y = pts[0][1]
+    for pt in pts:
+        px, py = pt[0], pt[1]
+        if px < min_x:
+            min_x = px
+        elif px > max_x:
+            max_x = px
+        if py < min_y:
+            min_y = py
+        elif py > max_y:
+            max_y = py
+    return (min_x, min_y, max_x, max_y)
+
+
+def _stroke_hit_test(
+    stroke: dict[str, Any],
+    x: float,
+    y: float,
+    radius: float,
+    bbox: tuple[float, float, float, float] | None = None,
+) -> bool:
     pts = stroke.get("points") or []
     if not pts:
         return False
+    if bbox is not None:
+        if x < bbox[0] - radius or x > bbox[2] + radius or y < bbox[1] - radius or y > bbox[3] + radius:
+            return False
     r_sq = radius * radius
     if len(pts) == 1:
         return (pts[0][0] - x) ** 2 + (pts[0][1] - y) ** 2 <= r_sq
@@ -49,7 +77,11 @@ def _stroke_hit_test(stroke: dict[str, Any], x: float, y: float, radius: float) 
 
 
 def _split_stroke_by_eraser(
-    stroke: dict[str, Any], x: float, y: float, radius: float
+    stroke: dict[str, Any],
+    x: float,
+    y: float,
+    radius: float,
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> list[list[list[float]]] | None:
     """Return surviving point runs after removing points within `radius` of (x, y).
 
@@ -58,7 +90,7 @@ def _split_stroke_by_eraser(
     pts = stroke.get("points") or []
     if not pts:
         return None
-    if not _stroke_hit_test(stroke, x, y, radius):
+    if not _stroke_hit_test(stroke, x, y, radius, bbox=bbox):
         return None
 
     r_sq = radius * radius
@@ -122,13 +154,13 @@ class Page:
     def to_storage(self) -> dict[str, Any]:
         d: dict[str, Any] = {
             "id": self.page_id,
-            "strokes": self.strokes,
+            "strokes": list(self.strokes),
             "backdrop": self.backdrop,
         }
         if self.bookmark:
             d["bookmark"] = self.bookmark
         if self.layers:
-            d["layers"] = self.layers
+            d["layers"] = [dict(ly) for ly in self.layers]
         return d
 
 
@@ -162,6 +194,7 @@ class BoardState:
         self._erase_before_strokes: list[dict[str, Any]] | None = None
         self._erase_mutated: bool = False
         self._last_deleted_page: tuple[int, Page, int | None] | None = None
+        self._stroke_bboxes: dict[int, tuple[int, tuple[float, float, float, float]]] = {}
 
         self.device: dict[str, Any] = {
             "connected": False,
@@ -464,13 +497,31 @@ class BoardState:
         self._touch()
         return [{"type": "history", "canUndo": True, "canRedo": False}]
 
+    def _get_stroke_bbox(self, stroke: dict[str, Any]) -> tuple[float, float, float, float] | None:
+        pts = stroke.get("points") or []
+        if not pts:
+            return None
+        key = id(pts)
+        sid = int(stroke.get("id", 0))
+        cached = self._stroke_bboxes.get(sid)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        bbox = _stroke_bbox(stroke)
+        if bbox is not None:
+            if len(self._stroke_bboxes) > 8192:
+                self._stroke_bboxes.clear()
+            self._stroke_bboxes[sid] = (key, bbox)
+        return bbox
+
     def _erase_at(self, x: float, y: float) -> list[dict[str, Any]]:
         mode = self.view.get("eraserMode", "stroke")
         if mode == "precision":
             new_strokes: list[dict[str, Any]] = []
             changed = False
             for s in self.page.strokes:
-                runs = _split_stroke_by_eraser(s, x, y, self.eraser_radius)
+                runs = _split_stroke_by_eraser(
+                    s, x, y, self.eraser_radius, bbox=self._get_stroke_bbox(s)
+                )
                 if runs is None:
                     new_strokes.append(s)
                 else:
@@ -502,7 +553,7 @@ class BoardState:
         removed_ids: list[int] = []
         kept: list[dict[str, Any]] = []
         for s in self.page.strokes:
-            if _stroke_hit_test(s, x, y, self.eraser_radius):
+            if _stroke_hit_test(s, x, y, self.eraser_radius, bbox=self._get_stroke_bbox(s)):
                 removed_ids.append(s["id"])
             else:
                 kept.append(s)

@@ -41,6 +41,18 @@ export class BoardView {
     this.live.inkCtx = this.live.ink.getContext("2d");
     this.live.fxCtx = this.live.fx.getContext("2d");
 
+    // Offscreen committed-stroke caches split by layer (highlighters underneath ink)
+    // so live pen-move frames only draw the active stroke + blit cached layers in O(1).
+    this._liveHiCache = document.createElement("canvas");
+    this._liveHiCtx = this._liveHiCache.getContext("2d");
+    this._liveInkCache = document.createElement("canvas");
+    this._liveInkCtx = this._liveInkCache.getContext("2d");
+    this._liveCacheDirty = true;
+    this._hasLiveHi = false;
+    this._hasLiveInk = false;
+    this._liveRafId = 0;
+    this._fxHadContent = true;
+
     this.boardW = 800;
     this.boardH = 600;
     this.dpr = Math.min(window.devicePixelRatio || 1, 2.5);
@@ -49,7 +61,6 @@ export class BoardView {
     this._texCache = new Map();
     this._localDown = false;
     this._laserKeyHeld = false;
-    this._lastRenderedStrokeLen = 0;
 
     this._bindEvents();
     this._bindStore();
@@ -114,15 +125,32 @@ export class BoardView {
       pane.style.height = `${this.boardH}px`;
     }
 
-    const canvases = [this.ref.bg, this.ref.ink, this.live.bg, this.live.ink, this.live.fx];
+    const canvases = [
+      this.ref.bg,
+      this.ref.ink,
+      this.live.bg,
+      this.live.ink,
+      this.live.fx,
+      this._liveHiCache,
+      this._liveInkCache,
+    ];
     for (const c of canvases) {
       c.width = Math.round(this.boardW * this.dpr);
       c.height = Math.round(this.boardH * this.dpr);
     }
-    for (const ctx of [this.ref.bgCtx, this.ref.inkCtx, this.live.bgCtx, this.live.inkCtx, this.live.fxCtx]) {
+    for (const ctx of [
+      this.ref.bgCtx,
+      this.ref.inkCtx,
+      this.live.bgCtx,
+      this.live.inkCtx,
+      this.live.fxCtx,
+      this._liveHiCtx,
+      this._liveInkCtx,
+    ]) {
       ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     }
 
+    this._liveCacheDirty = true;
     this.renderAll();
   }
 
@@ -283,38 +311,121 @@ export class BoardView {
     }
   }
 
-  renderInk() {
+  _rebuildLiveCache() {
+    const rot = this.store.view.rotation || 0;
+    const theme = this.store.view.theme;
+    const strokes = this.store.page?.strokes || [];
+
+    this._liveHiCtx.save();
+    this._liveHiCtx.setTransform(1, 0, 0, 1, 0, 0);
+    this._liveHiCtx.clearRect(0, 0, this._liveHiCache.width, this._liveHiCache.height);
+    this._liveHiCtx.restore();
+
+    this._liveInkCtx.save();
+    this._liveInkCtx.setTransform(1, 0, 0, 1, 0, 0);
+    this._liveInkCtx.clearRect(0, 0, this._liveInkCache.width, this._liveInkCache.height);
+    this._liveInkCtx.restore();
+
+    this._hasLiveHi = false;
+    this._hasLiveInk = false;
+    for (const s of strokes) {
+      if (s.tool === "highlighter") {
+        drawStroke(this._liveHiCtx, s, rot, this.boardW, this.boardH, theme);
+        this._hasLiveHi = true;
+      } else {
+        drawStroke(this._liveInkCtx, s, rot, this.boardW, this.boardH, theme);
+        this._hasLiveInk = true;
+      }
+    }
+    this._liveCacheDirty = false;
+  }
+
+  _appendCommittedStroke(stroke) {
+    if (!stroke || this._liveCacheDirty) {
+      this._liveCacheDirty = true;
+      return;
+    }
+    const rot = this.store.view.rotation || 0;
+    const theme = this.store.view.theme;
+    if (stroke.tool === "highlighter") {
+      drawStroke(this._liveHiCtx, stroke, rot, this.boardW, this.boardH, theme);
+      this._hasLiveHi = true;
+    } else {
+      drawStroke(this._liveInkCtx, stroke, rot, this.boardW, this.boardH, theme);
+      this._hasLiveInk = true;
+    }
+  }
+
+  _compositeLive() {
+    if (this._liveRafId) {
+      cancelAnimationFrame(this._liveRafId);
+      this._liveRafId = 0;
+    }
+    if (this._liveCacheDirty) {
+      this._rebuildLiveCache();
+    }
+    const ctx = this.live.inkCtx;
+    const active = this.store.activeStroke;
     const rot = this.store.view.rotation || 0;
     const theme = this.store.view.theme;
 
-    const drawLayered = (ctx, strokes, active) => {
-      // Pass 1: Highlighters always underneath ink (natural paper/chalk feel)
-      for (const s of strokes) {
-        if (s.tool === "highlighter") drawStroke(ctx, s, rot, this.boardW, this.boardH, theme);
-      }
-      if (active && active.tool === "highlighter") {
-        drawStroke(ctx, active, rot, this.boardW, this.boardH, theme);
-      }
-      // Pass 2: Pen, Marker, Pencil crisply on top
-      for (const s of strokes) {
-        if (s.tool !== "highlighter") drawStroke(ctx, s, rot, this.boardW, this.boardH, theme);
-      }
-      if (active && active.tool !== "highlighter") {
-        drawStroke(ctx, active, rot, this.boardW, this.boardH, theme);
-      }
-    };
-
-    // Live board
-    this.live.inkCtx.clearRect(0, 0, this.boardW, this.boardH);
-    drawLayered(this.live.inkCtx, this.store.page?.strokes || [], this.store.activeStroke);
-
-    // Reference previous board (in Dual-Board mode)
-    if (this.isDualVisible()) {
-      this.ref.inkCtx.clearRect(0, 0, this.boardW, this.boardH);
-      if (this.store.prevPage) {
-        drawLayered(this.ref.inkCtx, this.store.prevPage.strokes || [], null);
-      }
+    // 1:1 pixel clear & blit under identity transform (no subpixel resampling)
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, this.live.ink.width, this.live.ink.height);
+    if (this._hasLiveHi) {
+      ctx.drawImage(this._liveHiCache, 0, 0);
     }
+    ctx.restore();
+
+    // Active highlighter sits beneath committed ink
+    if (active && active.tool === "highlighter") {
+      drawStroke(ctx, active, rot, this.boardW, this.boardH, theme);
+    }
+
+    if (this._hasLiveInk) {
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(this._liveInkCache, 0, 0);
+      ctx.restore();
+    }
+
+    // Active pen/marker/pencil sits crisply on top
+    if (active && active.tool !== "highlighter") {
+      drawStroke(ctx, active, rot, this.boardW, this.boardH, theme);
+    }
+  }
+
+  scheduleLiveComposite() {
+    if (this._liveRafId) return;
+    this._liveRafId = requestAnimationFrame(() => {
+      this._liveRafId = 0;
+      this._compositeLive();
+    });
+  }
+
+  renderRefInk() {
+    if (!this.isDualVisible()) return;
+    const rot = this.store.view.rotation || 0;
+    const theme = this.store.view.theme;
+    const ctx = this.ref.inkCtx;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, this.ref.ink.width, this.ref.ink.height);
+    ctx.restore();
+    const strokes = this.store.prevPage?.strokes || [];
+    for (const s of strokes) {
+      if (s.tool === "highlighter") drawStroke(ctx, s, rot, this.boardW, this.boardH, theme);
+    }
+    for (const s of strokes) {
+      if (s.tool !== "highlighter") drawStroke(ctx, s, rot, this.boardW, this.boardH, theme);
+    }
+  }
+
+  renderInk() {
+    this._liveCacheDirty = true;
+    this._compositeLive();
+    this.renderRefInk();
   }
 
   renderAll() {
@@ -357,18 +468,42 @@ export class BoardView {
     ctx.restore();
   }
 
+  _hasCropOverlay() {
+    if (this.isStage || this.presentation) return false;
+    const crop = this.store.view.crop;
+    if (!crop) return false;
+    return (crop.top || 0) > 0 || (crop.bottom || 0) > 0 || (crop.left || 0) > 0 || (crop.right || 0) > 0;
+  }
+
   _renderFx(now) {
+    const TRAIL_MS = 320;
+    if (this.store.laserTrail.length > 0) {
+      this.store.laserTrail = this.store.laserTrail.filter(pt => now - pt.ts < TRAIL_MS);
+    }
+    const h = this.store.hover;
+    const hasHover = !!(h && now - h.ts < 2500);
+    const hasTrail = this.store.laserTrail.length > 1;
+    const hasCrop = this._hasCropOverlay();
+
+    if (!hasHover && !hasTrail && !hasCrop) {
+      if (this._fxHadContent) {
+        this.live.fxCtx.clearRect(0, 0, this.boardW, this.boardH);
+        this._fxHadContent = false;
+      }
+      requestAnimationFrame((t) => this._renderFx(t));
+      return;
+    }
+
     const ctx = this.live.fxCtx;
     ctx.clearRect(0, 0, this.boardW, this.boardH);
+    this._fxHadContent = true;
 
-    this._renderCropOverlay(ctx);
+    if (hasCrop) this._renderCropOverlay(ctx);
 
     const rot = this.store.view.rotation || 0;
     const theme = getTheme(this.store.view.theme);
-    const TRAIL_MS = 320;
-    this.store.laserTrail = this.store.laserTrail.filter(pt => now - pt.ts < TRAIL_MS);
 
-    if (this.store.laserTrail.length > 1) {
+    if (hasTrail) {
       ctx.save();
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
@@ -395,8 +530,7 @@ export class BoardView {
       ctx.restore();
     }
 
-    const h = this.store.hover;
-    if (h && now - h.ts < 2500) {
+    if (hasHover) {
       const [hx, hy] = normToBoard(h.x, h.y, rot, this.boardW, this.boardH);
       ctx.save();
       if (h.laser) {
@@ -440,14 +574,14 @@ export class BoardView {
     let prevAspect = this.effectiveAspect();
     let prevDual = this.isDualVisible();
 
-    const syncLayout = () => {
+    const syncLayout = (forceRender = true) => {
       const a = this.effectiveAspect();
       const d = this.isDualVisible();
       if (Math.abs(a - prevAspect) > 0.005 || d !== prevDual) {
         prevAspect = a;
         prevDual = d;
         this.resize();
-      } else {
+      } else if (forceRender) {
         this.renderAll();
       }
     };
@@ -459,18 +593,23 @@ export class BoardView {
       this.resize();
     });
 
-    this.store.on("device", syncLayout);
+    // Device telemetry (battery/RSSI every 30s) only requires re-layout if aspect changed
+    this.store.on("device", () => syncLayout(false));
     this.store.on("view", () => {
       document.body.dataset.theme = this.store.view.theme;
-      syncLayout();
+      syncLayout(true);
     });
 
-    this.store.on("stroke_start", () => this.renderInk());
-    this.store.on("stroke_pt", () => this.renderInk());
-    this.store.on("ink_dirty", () => this.renderInk());
+    this.store.on("stroke_start", () => this.scheduleLiveComposite());
+    this.store.on("stroke_pt", () => this.scheduleLiveComposite());
+    this.store.on("ink_dirty", () => {
+      this._liveCacheDirty = true;
+      this.scheduleLiveComposite();
+    });
 
     this.store.on("stroke_end", (finished) => {
-      this.renderInk();
+      this._appendCommittedStroke(finished);
+      this._compositeLive();
       // Shape Assist runs on Presenter Studio (so /stage receives the canonical snapped stroke)
       if (!this.isStage && this.store.view.shapeAssist && finished && finished.tool === "pen" && !finished.snapped) {
         const shape = recognizeShape(finished.points);

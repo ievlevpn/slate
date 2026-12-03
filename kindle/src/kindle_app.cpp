@@ -167,6 +167,24 @@ struct LocalStroke {
     uint8_t color = 0;  // 0..4
     float width = 2.8f;
     std::vector<LocalPoint> pts;
+    float minX = 0.0f, minY = 0.0f, maxX = 0.0f, maxY = 0.0f;
+    bool bboxValid = false;
+
+    void recomputeBBox() {
+        if (pts.empty()) {
+            bboxValid = false;
+            return;
+        }
+        minX = maxX = pts[0].nx;
+        minY = maxY = pts[0].ny;
+        for (const auto& pt : pts) {
+            if (pt.nx < minX) minX = pt.nx;
+            else if (pt.nx > maxX) maxX = pt.nx;
+            if (pt.ny < minY) minY = pt.ny;
+            else if (pt.ny > maxY) maxY = pt.ny;
+        }
+        bboxValid = true;
+    }
 };
 
 struct ToolMemory {
@@ -218,6 +236,10 @@ float distPtSegSq(float px, float py, float ax, float ay, float bx, float by) {
 
 bool strokeHitTest(const LocalStroke& s, float nx, float ny, float rad) {
     if (s.pts.empty()) return false;
+    if (s.bboxValid &&
+        (nx < s.minX - rad || nx > s.maxX + rad || ny < s.minY - rad || ny > s.maxY + rad)) {
+        return false;
+    }
     const float r2 = rad * rad;
     if (s.pts.size() == 1) {
         float dx = s.pts[0].nx - nx, dy = s.pts[0].ny - ny;
@@ -416,12 +438,15 @@ public:
             if (!pendingInkDirty_.empty() || !pendingHiDirty_.empty()) {
                 const int64_t rem = 18 - (preNow - lastInkFlushMs);
                 pollMs = rem > 1 ? static_cast<int>(rem) : 1;
+            } else if (pendingEraseRedraw_) {
+                const int64_t rem = 55 - (preNow - lastEraseRedrawMs_);
+                pollMs = rem > 1 ? static_cast<int>(rem) : 1;
             } else if (!pendingColorSettle_.empty() && !penTouching_) {
                 const int64_t rem = 600 - (preNow - lastPenUpMs_);
                 pollMs = rem > 1 ? static_cast<int>(std::min<int64_t>(rem, 1500)) : 1;
             }
             // Hold-to-snap timer wakeup (only active while holding pen tip still mid-stroke)
-            const bool snapArmed = snapEnabled_ && penTouching_ && !strokeSnapped_ &&
+            const bool snapArmed = snapEnabled_ && penTouching_ && !strokeSnapped_ && !snapCheckedAtHold_ &&
                                    tool_ != 5 && !activeStroke_.pts.empty() &&
                                    activeStroke_.tool != 1 && strokeTraveledPx_ >= 45.0f;
             if (snapArmed) {
@@ -606,11 +631,18 @@ public:
                 }
             }
 
-            // Hold-to-Snap check (fires once after holding nib steady for 420 ms)
-            if (snapEnabled_ && penTouching_ && !strokeSnapped_ && tool_ != 5 &&
+            // Hold-to-Snap check (fires once per hold position after holding nib steady for 420 ms)
+            if (snapEnabled_ && penTouching_ && !strokeSnapped_ && !snapCheckedAtHold_ && tool_ != 5 &&
                 !activeStroke_.pts.empty() && activeStroke_.tool != 1 &&
                 strokeTraveledPx_ >= 45.0f && (now - penStillSinceMs_ >= kSnapHoldMs)) {
                 tryHoldSnapActiveStroke();
+            }
+
+            // Flush throttled eraser redraws
+            if (pendingEraseRedraw_ && (now - lastEraseRedrawMs_ >= 55)) {
+                pendingEraseRedraw_ = false;
+                lastEraseRedrawMs_ = now;
+                redrawCanvas(RefreshMode::FastUi);
             }
 
             // Flush live ink (WFM_A2) or live highlighter (WFM_GL16 - zero 1-bit box trails!)
@@ -1174,6 +1206,7 @@ private:
         pendingInkDirty_ = {};
         pendingHiDirty_ = {};
         pendingColorSettle_ = {};
+        pendingEraseRedraw_ = false;
         if (overviewOpen_) {
             drawOverview();
         } else {
@@ -1199,6 +1232,7 @@ private:
         pendingInkDirty_ = {};
         pendingHiDirty_ = {};
         pendingColorSettle_ = {};
+        pendingEraseRedraw_ = false;
         drawToolbar();
         if (overviewOpen_) {
             drawOverview();
@@ -1328,6 +1362,7 @@ private:
                     pt.nx = std::clamp(pt.nx + dx, 0.0f, 1.0f);
                     pt.ny = std::clamp(pt.ny + dy, 0.0f, 1.0f);
                 }
+                dup.recomputeBBox();
                 newSel.push_back(static_cast<uint16_t>(page().strokes.size()));
                 page().strokes.push_back(std::move(dup));
             }
@@ -1341,8 +1376,12 @@ private:
     }
 
     void tryHoldSnapActiveStroke() {
-        strokeSnapped_ = true;  // fire at most once per stroke
-        if (activeStroke_.pts.size() < 6) return;
+        snapCheckedAtHold_ = true;  // avoid 1 ms busy-loop if this hold isn't a snappable shape
+        strokeSnapped_ = true;      // fire at most once per stroke once snapped
+        if (activeStroke_.pts.size() < 6) {
+            strokeSnapped_ = false;
+            return;
+        }
         std::vector<GeomPt> raw;
         raw.reserve(activeStroke_.pts.size());
         for (const auto& pt : activeStroke_.pts) raw.push_back({pt.nx, pt.ny, pt.p});
@@ -2187,6 +2226,7 @@ private:
                 s.pts.push_back({nx, ny, np});
                 off += 6;
             }
+            s.recomputeBBox();
             hydrated.push_back(std::move(s));
         }
 
@@ -2297,24 +2337,35 @@ private:
     }
 
     void eraseLocalAt(float nx, float ny) {
-        bool erasedAny = false;
         auto& strokes = page().strokes;
-        std::vector<LocalStroke> kept;
-        kept.reserve(strokes.size());
-        for (const auto& s : strokes) {
-            if (strokeHitTest(s, nx, ny, 0.018f)) {
-                if (!eraseMutated_) {
-                    eraseBefore_ = strokes;
-                    eraseMutated_ = true;
-                }
-                erasedAny = true;
-            } else {
-                kept.push_back(s);
+        size_t firstHit = strokes.size();
+        for (size_t i = 0; i < strokes.size(); ++i) {
+            if (strokeHitTest(strokes[i], nx, ny, 0.018f)) {
+                firstHit = i;
+                break;
             }
         }
-        if (erasedAny) {
-            strokes = std::move(kept);
+        if (firstHit == strokes.size()) return;  // zero allocations/copies on miss!
+
+        if (!eraseMutated_) {
+            eraseBefore_ = strokes;
+            eraseMutated_ = true;
+        }
+        size_t writeIdx = firstHit;
+        for (size_t i = firstHit + 1; i < strokes.size(); ++i) {
+            if (!strokeHitTest(strokes[i], nx, ny, 0.018f)) {
+                strokes[writeIdx++] = std::move(strokes[i]);
+            }
+        }
+        strokes.resize(writeIdx);
+
+        const int64_t now = steadyMs();
+        if (now - lastEraseRedrawMs_ >= 55) {
+            pendingEraseRedraw_ = false;
+            lastEraseRedrawMs_ = now;
             redrawCanvas(RefreshMode::FastUi);
+        } else {
+            pendingEraseRedraw_ = true;
         }
     }
 
@@ -2378,6 +2429,7 @@ private:
                             pt.nx = std::clamp(pt.nx + dx, 0.0f, 1.0f);
                             pt.ny = std::clamp(pt.ny + dy, 0.0f, 1.0f);
                         }
+                        page().strokes[idx].recomputeBBox();
                     }
                     recomputeSelectionRect();
                     client_->enqueue(wire::encodeMoveStrokes(dx, dy, selectedIdx_));
@@ -2496,6 +2548,7 @@ private:
         if (e.type == PenEvent::Type::Down) {
             penTouching_ = true;
             strokeSnapped_ = false;
+            snapCheckedAtHold_ = false;
             strokeTraveledPx_ = 0.0f;
             penStillOrigin_ = e.pos;
             penStillSinceMs_ = e.t_ms;
@@ -2506,7 +2559,11 @@ private:
             } else {
                 const uint8_t effTool = e.button ? 1 : tool_;
                 const uint8_t effColor = (effTool == 1 && color_ == 0) ? 2 : color_;
-                activeStroke_ = LocalStroke{effTool, effColor, width_, {{nx, ny, np}}};
+                activeStroke_ = LocalStroke{};
+                activeStroke_.tool = effTool;
+                activeStroke_.color = effColor;
+                activeStroke_.width = width_;
+                activeStroke_.pts.push_back({nx, ny, np});
                 activeStrokeDirty_ = {};
                 const bool wetDrawingThis = (wet_ != nullptr) && (effTool != 1);
                 if (!wetDrawingThis) {
@@ -2528,6 +2585,7 @@ private:
                                static_cast<float>(e.pos.y - penStillOrigin_.y)) > 15.0f) {
                     penStillOrigin_ = e.pos;
                     penStillSinceMs_ = e.t_ms;
+                    snapCheckedAtHold_ = false;
                 }
 
                 activeStroke_.pts.push_back({nx, ny, np});
@@ -2544,6 +2602,11 @@ private:
             penTouching_ = false;
             if (localErasing_) {
                 localErasing_ = false;
+                if (pendingEraseRedraw_) {
+                    pendingEraseRedraw_ = false;
+                    lastEraseRedrawMs_ = steadyMs();
+                    redrawCanvas(RefreshMode::FastUi);
+                }
                 if (eraseMutated_) {
                     pushUndoReplace(std::move(eraseBefore_));
                     eraseMutated_ = false;
@@ -2554,6 +2617,7 @@ private:
                 const bool wasHi = (activeStroke_.tool == 1);
                 const bool wasSnapped = strokeSnapped_;
                 const bool needsColorSettle = disp_.hasColorPanel() && (activeStroke_.color != 0 || wasHi);
+                activeStroke_.recomputeBBox();
                 page().strokes.push_back(std::move(activeStroke_));
                 if (wasSnapped) {
                     client_->enqueue(wire::encodeSnapStroke(page().strokes.back().pts));
@@ -2561,6 +2625,7 @@ private:
                 activeStroke_ = {};
                 activeStrokeDirty_ = {};
                 strokeSnapped_ = false;
+                snapCheckedAtHold_ = false;
                 lastPenUpMs_ = steadyMs();
 
                 if (!pendingInkDirty_.empty()) {
@@ -2640,9 +2705,12 @@ private:
     Rect pendingColorSettle_{};
     int64_t lastPenUpMs_ = 0;
     bool strokeSnapped_ = false;
+    bool snapCheckedAtHold_ = false;
     float strokeTraveledPx_ = 0.0f;
     Point penStillOrigin_{};
     int64_t penStillSinceMs_ = 0;
+    bool pendingEraseRedraw_ = false;
+    int64_t lastEraseRedrawMs_ = 0;
 
     // Lasso select & move state
     std::vector<GeomPt> lassoPoly_;

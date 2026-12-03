@@ -250,8 +250,8 @@ export function drawStroke(ctx, stroke, rotation, boardW, boardH, themeName) {
     return;
   }
 
-  // Subtle soft chalk bloom on dark blackboard themes
-  if (theme.dark) {
+  // Subtle soft chalk bloom on dark blackboard themes (skip on tiny thumbnails where it's invisible & costly)
+  if (theme.dark && minDim >= 320) {
     ctx.shadowColor = color;
     ctx.shadowBlur = 0.7;
   }

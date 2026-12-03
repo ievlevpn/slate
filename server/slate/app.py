@@ -130,8 +130,14 @@ class SlateServer:
 
     async def _debounced_save(self) -> None:
         try:
-            await asyncio.sleep(0.35)
-            self._save_now()
+            while self.store is not None and self.board.dirty:
+                await asyncio.sleep(1.2)
+                if self.store is None or not self.board.dirty:
+                    return
+                payload = self.board.to_storage()
+                self.board.dirty = False
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(None, self.store.save_session, payload)
         except asyncio.CancelledError:
             pass
 
@@ -188,17 +194,14 @@ class SlateServer:
             self._schedule_save()
         if not events or not self.ws_clients:
             return
-        payloads = [json.dumps(ev, separators=(",", ":")) for ev in events]
+        raw = b"".join(
+            WSClient.encode_frame(0x1, json.dumps(ev, separators=(",", ":")).encode("utf-8"))
+            for ev in events
+        )
         dead: list[WSClient] = []
         for client in list(self.ws_clients):
-            if client.closed:
+            if not client.send_raw_nowait(raw):
                 dead.append(client)
-                continue
-            for p in payloads:
-                await client.send_text(p)
-                if client.closed:
-                    dead.append(client)
-                    break
         for c in dead:
             self.ws_clients.discard(c)
 

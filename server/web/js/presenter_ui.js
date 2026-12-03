@@ -120,7 +120,35 @@ function rememberTool(t) {
   }
 }
 
-function updateUI() {
+let _renderedSwatchTheme = null;
+const _thumbRepainters = new Map();
+let _thumbRepaintTimer = null;
+
+function updateWelcomeVisibility() {
+  if (!welcomeCard) return;
+  const emptyBoard = store.pageCount <= 1 && (!store.page?.strokes || store.page.strokes.length === 0) && !store.page?.backdrop && !store.activeStroke;
+  welcomeCard.classList.toggle("hidden", store.device.connected || !emptyBoard);
+}
+
+function updateHistoryButtons() {
+  btnUndo.disabled = !store.page?.canUndo;
+  btnRedo.disabled = !store.page?.canRedo;
+}
+
+function scheduleCurrentThumbRepaint() {
+  if (pagesDrawer.classList.contains("closed")) return;
+  if (_thumbRepaintTimer !== null) clearTimeout(_thumbRepaintTimer);
+  _thumbRepaintTimer = setTimeout(() => {
+    _thumbRepaintTimer = null;
+    if (pagesDrawer.classList.contains("closed")) return;
+    const repaint = _thumbRepainters.get(store.pageIndex);
+    if (repaint) repaint();
+    else renderThumbnails();
+  }, 250);
+}
+
+function updateUI(opts = {}) {
+  const { rebuildThumbs = true } = opts;
   const { view, tool, device } = store;
   rememberTool(tool);
   document.body.dataset.theme = view.theme;
@@ -161,8 +189,7 @@ function updateUI() {
       pinPillLabel.textContent = `Pinned: p.${store.pinnedPageIndex + 1}${bm}`;
     }
   }
-  btnUndo.disabled = !store.page?.canUndo;
-  btnRedo.disabled = !store.page?.canRedo;
+  updateHistoryButtons();
   btnDual.classList.toggle("active", !!view.dualBoard);
   document.querySelectorAll("[data-set-theme]").forEach(b => {
     b.classList.toggle("active", b.dataset.setTheme === view.theme);
@@ -177,20 +204,28 @@ function updateUI() {
     b.classList.toggle("active", b.dataset.tool === tool.tool);
   });
 
-  // Swatches
+  // Swatches (only rebuild DOM when theme changes; otherwise toggle active class)
   const pal = getTheme(view.theme).palette;
-  swatchesEl.innerHTML = "";
-  pal.forEach((hex, idx) => {
-    const el = document.createElement("button");
-    el.className = "swatch" + (tool.color === idx ? " active" : "");
-    el.style.background = hex;
-    el.title = `Color ${idx + 1} (key ${idx + 1})`;
-    el.addEventListener("click", () => {
-      const targetTool = (tool.tool === "eraser" || tool.tool === "laser") ? "pen" : tool.tool;
-      store.send({ type: "set_tool", color: idx, tool: targetTool });
+  if (_renderedSwatchTheme !== view.theme || swatchesEl.children.length !== pal.length) {
+    _renderedSwatchTheme = view.theme;
+    swatchesEl.innerHTML = "";
+    pal.forEach((hex, idx) => {
+      const el = document.createElement("button");
+      el.className = "swatch" + (tool.color === idx ? " active" : "");
+      el.style.background = hex;
+      el.title = `Color ${idx + 1} (key ${idx + 1})`;
+      el.addEventListener("click", () => {
+        const curTool = store.tool.tool;
+        const targetTool = (curTool === "eraser" || curTool === "laser") ? "pen" : curTool;
+        store.send({ type: "set_tool", color: idx, tool: targetTool });
+      });
+      swatchesEl.appendChild(el);
     });
-    swatchesEl.appendChild(el);
-  });
+  } else {
+    Array.from(swatchesEl.children).forEach((el, idx) => {
+      el.classList.toggle("active", tool.color === idx);
+    });
+  }
 
   // Brush widths
   document.querySelectorAll(".wdot").forEach(btn => {
@@ -214,18 +249,20 @@ function updateUI() {
     if (val) val.textContent = `${pct}%`;
   }
 
-  if (!pagesDrawer.classList.contains("closed")) {
+  if (rebuildThumbs && !pagesDrawer.classList.contains("closed")) {
     renderThumbnails();
   }
 
   // Show gentle welcome card only while waiting on a completely blank first session
-  if (welcomeCard) {
-    const emptyBoard = store.pageCount <= 1 && (!store.page?.strokes || store.page.strokes.length === 0) && !store.page?.backdrop && !store.activeStroke;
-    welcomeCard.classList.toggle("hidden", device.connected || !emptyBoard);
-  }
+  updateWelcomeVisibility();
 }
 
 function renderThumbnails() {
+  if (_thumbRepaintTimer !== null) {
+    clearTimeout(_thumbRepaintTimer);
+    _thumbRepaintTimer = null;
+  }
+  _thumbRepainters.clear();
   pagesList.innerHTML = "";
   const { view } = store;
 
@@ -275,7 +312,8 @@ function renderThumbnails() {
         const dh = img.naturalHeight * sc;
         ctx.drawImage(img, bx + (bw - dw) * 0.5, by + (bh - dh) * 0.5, dw, dh);
       }
-      const strokes = pg.strokes || [];
+      const curPg = store.pages[idx] || pg;
+      const strokes = curPg.strokes || [];
       for (const s of strokes) {
         if (s.tool === "highlighter") drawStroke(ctx, s, view.rotation || 0, 220, 165, view.theme);
       }
@@ -283,6 +321,7 @@ function renderThumbnails() {
         if (s.tool !== "highlighter") drawStroke(ctx, s, view.rotation || 0, 220, 165, view.theme);
       }
     };
+    _thumbRepainters.set(idx, repaintThumb);
 
     if (pg.backdrop) {
       const img = new Image();
@@ -481,10 +520,24 @@ async function refreshSessions() {
   }
 }
 
-// Store subscriptions
-for (const ev of ["snapshot", "status", "device", "tool", "view", "history", "page_state", "stroke_start", "stroke_end"]) {
-  store.on(ev, updateUI);
+// Store subscriptions (avoid tearing down DOM/thumbnails on high-frequency stroke or telemetry events)
+for (const ev of ["snapshot", "view", "page_state"]) {
+  store.on(ev, () => updateUI({ rebuildThumbs: true }));
 }
+for (const ev of ["status", "device", "tool"]) {
+  store.on(ev, () => updateUI({ rebuildThumbs: false }));
+}
+store.on("stroke_start", updateWelcomeVisibility);
+store.on("stroke_end", () => {
+  updateHistoryButtons();
+  updateWelcomeVisibility();
+  scheduleCurrentThumbRepaint();
+});
+store.on("ink_dirty", () => {
+  updateHistoryButtons();
+  scheduleCurrentThumbRepaint();
+});
+store.on("history", updateHistoryButtons);
 
 // Toolbar actions
 document.querySelectorAll("[data-tool]").forEach(btn => {

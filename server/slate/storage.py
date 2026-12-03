@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ class SessionStore:
         self.assets_dir = self.root / "assets"
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         self.assets_dir.mkdir(parents=True, exist_ok=True)
+        self._save_lock = threading.Lock()
 
     def _session_path(self, session_id: str) -> Path:
         if not SAFE_ID_RE.match(session_id):
@@ -41,8 +43,9 @@ class SessionStore:
         path = self._session_path(sid)
         tmp = path.with_suffix(".json.tmp")
         data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
+        with self._save_lock:
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
 
     def load_session(self, session_id: str) -> dict[str, Any] | None:
         try:

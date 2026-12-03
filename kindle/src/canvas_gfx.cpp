@@ -261,18 +261,31 @@ Rect CanvasGfx::drawSegment(int x0, int y0, int x1, int y1, float radius, RGB c,
     const float dx = static_cast<float>(x1 - x0);
     const float dy = static_cast<float>(y1 - y0);
     const float lenSq = dx * dx + dy * dy;
+    const float invLenSq = (lenSq > 0.001f) ? (1.0f / lenSq) : 0.0f;
     const float rSq = r * r;
+    const bool clampScanX = std::fabs(dy) > 0.5f && bbox.w > 2 * pad + 4;
+    const float slopeX = clampScanX ? (dx / dy) : 0.0f;
+    const float halfSpanX = clampScanX ? (r * std::sqrt(lenSq) / std::fabs(dy) + 1.5f) : 0.0f;
+    const int xMaxLimit = bbox.x + bbox.w - 1;
 
     for (int py = bbox.y; py < bbox.y + bbox.h; ++py) {
-        for (int px = bbox.x; px < bbox.x + bbox.w; ++px) {
+        int xs = bbox.x;
+        int xe = xMaxLimit;
+        if (clampScanX) {
+            const float xc = static_cast<float>(x0) + static_cast<float>(py - y0) * slopeX;
+            xs = std::max(bbox.x, static_cast<int>(std::floor(xc - halfSpanX)));
+            xe = std::min(xMaxLimit, static_cast<int>(std::ceil(xc + halfSpanX)));
+        }
+        const float pyRel = static_cast<float>(py - y0);
+        const float pyDot = pyRel * dy;
+        for (int px = xs; px <= xe; ++px) {
             float t = 0.0f;
-            if (lenSq > 0.001f) {
-                t = std::clamp(((px - x0) * dx + (py - y0) * dy) / lenSq, 0.0f, 1.0f);
+            if (invLenSq > 0.0f) {
+                t = std::clamp((static_cast<float>(px - x0) * dx + pyDot) * invLenSq, 0.0f, 1.0f);
             }
-            const float cx = x0 + t * dx;
-            const float cy = y0 + t * dy;
-            const float d2 = (px - cx) * (px - cx) + (py - cy) * (py - cy);
-            if (d2 <= rSq) putPixel(px, py, c, alpha);
+            const float ex = static_cast<float>(px - x0) - t * dx;
+            const float ey = pyRel - t * dy;
+            if (ex * ex + ey * ey <= rSq) putPixel(px, py, c, alpha);
         }
     }
     return bbox;
@@ -292,18 +305,31 @@ Rect CanvasGfx::drawSegmentDarken(int x0, int y0, int x1, int y1, float radius, 
     const float dx = static_cast<float>(x1 - x0);
     const float dy = static_cast<float>(y1 - y0);
     const float lenSq = dx * dx + dy * dy;
+    const float invLenSq = (lenSq > 0.001f) ? (1.0f / lenSq) : 0.0f;
     const float rSq = r * r;
+    const bool clampScanX = std::fabs(dy) > 0.5f && bbox.w > 2 * pad + 4;
+    const float slopeX = clampScanX ? (dx / dy) : 0.0f;
+    const float halfSpanX = clampScanX ? (r * std::sqrt(lenSq) / std::fabs(dy) + 1.5f) : 0.0f;
+    const int xMaxLimit = bbox.x + bbox.w - 1;
 
     for (int py = bbox.y; py < bbox.y + bbox.h; ++py) {
-        for (int px = bbox.x; px < bbox.x + bbox.w; ++px) {
+        int xs = bbox.x;
+        int xe = xMaxLimit;
+        if (clampScanX) {
+            const float xc = static_cast<float>(x0) + static_cast<float>(py - y0) * slopeX;
+            xs = std::max(bbox.x, static_cast<int>(std::floor(xc - halfSpanX)));
+            xe = std::min(xMaxLimit, static_cast<int>(std::ceil(xc + halfSpanX)));
+        }
+        const float pyRel = static_cast<float>(py - y0);
+        const float pyDot = pyRel * dy;
+        for (int px = xs; px <= xe; ++px) {
             float t = 0.0f;
-            if (lenSq > 0.001f) {
-                t = std::clamp(((px - x0) * dx + (py - y0) * dy) / lenSq, 0.0f, 1.0f);
+            if (invLenSq > 0.0f) {
+                t = std::clamp((static_cast<float>(px - x0) * dx + pyDot) * invLenSq, 0.0f, 1.0f);
             }
-            const float cx = x0 + t * dx;
-            const float cy = y0 + t * dy;
-            const float d2 = (px - cx) * (px - cx) + (py - cy) * (py - cy);
-            if (d2 <= rSq) putPixelDarken(px, py, tint);
+            const float ex = static_cast<float>(px - x0) - t * dx;
+            const float ey = pyRel - t * dy;
+            if (ex * ex + ey * ey <= rSq) putPixelDarken(px, py, tint);
         }
     }
     return bbox;

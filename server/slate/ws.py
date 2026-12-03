@@ -39,6 +39,26 @@ class WSClient:
             header.extend(struct.pack("!Q", length))
         return bytes(header) + payload
 
+    def send_raw_nowait(self, frame: bytes, max_buffer: int = 4 * 1024 * 1024) -> bool:
+        """Queue pre-encoded WS frame(s) without stalling the caller on slow consumers."""
+        if self.closed or self.writer.is_closing():
+            self.closed = True
+            return False
+        transport = self.writer.transport
+        if transport is not None and transport.get_write_buffer_size() > max_buffer:
+            self.closed = True
+            try:
+                self.writer.close()
+            except (ConnectionError, OSError):
+                pass
+            return False
+        try:
+            self.writer.write(frame)
+            return True
+        except (ConnectionError, OSError):
+            self.closed = True
+            return False
+
     async def send_text(self, text: str) -> None:
         if self.closed:
             return
