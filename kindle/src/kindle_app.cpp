@@ -375,13 +375,16 @@ public:
                      disp_.width(), disp_.height(),
                      map_.quarterTurns, disp_.hasColorPanel() ? 1 : 0);
 
-        // Try hardware WetInk (1st-gen B&W Scribe; Colorsoft uses MIT-SHM A2)
+        // Try hardware WetInk (1st-gen B&W Scribe; Colorsoft & newer Scribes use MIT-SHM DU ink)
         WetInk::forceOff();
         if (opts_.allowWetInk) {
             wet_ = WetInk::open();
             if (wet_ && !wet_->connect(disp_.window(), 0, kToolbarH, disp_.width(), disp_.height() - kToolbarH)) {
                 wet_.reset();
             }
+        }
+        if (!wet_) {
+            disp_.enableMtkStylusMode();
         }
         syncWetInkTool();
 
@@ -559,11 +562,21 @@ public:
             } else if (exposed) {
                 redrawAll(RefreshMode::Quality);
             }
+            // Clear stale penInRange_ if a BTN_TOOL_PEN Leave event was ever missed near the bezel
+            if (penInRange_ && !penTouching_ && (now - lastPenEventMs_ >= 5000)) {
+                penInRange_ = false;
+            }
+
             for (const auto& t : touches) {
-                // Ignore X11 ButtonPress synthesized from stylus taps (already handled via raw Wacom evdev!)
-                if (t.type == TouchEvent::Type::Down && !penTouching_ && !penInRange_ &&
-                    (now - lastPenEventMs_ >= 400)) {
-                    if (handleUiTap(t.x, t.y, now)) {
+                // Ignore X11 ButtonPress synthesized from stylus taps (already handled via raw Wacom evdev!).
+                // In the top toolbar band, only block right after an actual pen touch (hover over the
+                // canvas never synthesizes an X11 ButtonPress), so finger taps on X work on the first try.
+                if (t.type == TouchEvent::Type::Down && !penTouching_) {
+                    const bool inToolbar = (t.y < kToolbarH);
+                    const bool allowTouch = inToolbar
+                                                ? (now - lastPenTouchMs_ >= 250)
+                                                : (!penInRange_ && (now - lastPenEventMs_ >= 400));
+                    if (allowTouch && handleUiTap(t.x, t.y, now)) {
                         lastActivityMs = now;
                     }
                 }
@@ -669,6 +682,9 @@ public:
             setWinmgrOrientationLock("U");
         }
         if (wet_) wet_->disconnect();
+        // Close the X11 window immediately so the Kindle UI returns at once,
+        // even if NetClient is still unwinding a slow network attempt.
+        disp_.closeWindow();
         client_->stop();
         if (touchFd >= 0) ::close(touchFd);
         if (pwrFd >= 0) ::close(pwrFd);
@@ -700,8 +716,8 @@ private:
         wet_->setMode(wantPen ? WetInk::Mode::Pen : WetInk::Mode::Paused);
         float t = width_ * 1.25f;
         if (tool_ == 3) t *= 1.55f;
-        else if (tool_ == 4) t *= 0.72f;
-        wet_->setThickness(std::clamp(t, 1.5f, 12.0f));
+        else if (tool_ == 4) t *= 0.78f;
+        wet_->setThickness(std::clamp(t, 2.0f, 12.0f));
     }
 
     void saveToolMemory() {
@@ -727,8 +743,8 @@ private:
         const float p = std::clamp(pressure, 0.1f, 1.0f);
         if (tool == 1) return std::max(10.0f * scale, base * 2.6f);
         if (tool == 3) return std::max(2.0f * scale, base * 1.55f * (0.78f + 0.35f * p)) * 0.5f;
-        if (tool == 4) return std::max(1.0f, base * 0.68f * (0.45f + 0.9f * p)) * 0.5f;
-        return std::max(1.2f, base * (0.42f + 1.05f * std::pow(p, 0.82f))) * 0.5f;
+        if (tool == 4) return std::max(1.25f, base * 0.72f * (0.48f + 0.88f * p)) * 0.5f;
+        return std::max(1.35f, base * (0.45f + 1.02f * std::pow(p, 0.82f))) * 0.5f;
     }
 
     int canvasX(float nx) const {
@@ -746,8 +762,9 @@ private:
             return gfx_.drawSegmentDarken(x0, y0, x1, y1, r, highlighterTint(color));
         }
         const RGB col = disp_.hasColorPanel() ? kEinkColors[color % 5] : RGB{0, 0, 0};
-        const uint8_t alpha = (tool == 4) ? 210 : 255;
-        return gfx_.drawSegment(x0, y0, x1, y1, r, col, alpha);
+        // Always draw opaque ink on e-ink: translucent alpha (e.g. 210 -> luma 45) gets dropped
+        // by 1-bit WFM_A2/WFM_DU waveforms except where consecutive segments overlap at sample dots!
+        return gfx_.drawSegment(x0, y0, x1, y1, r, col, 255);
     }
 
     Rect drawLocalStroke(const LocalStroke& s) {
@@ -1139,10 +1156,11 @@ private:
                 continue;
             }
 
-            const RGB bg = active ? RGB{22, 22, 24} : RGB{255, 255, 255};
-            const RGB fg = active ? RGB{255, 255, 255} : RGB{22, 22, 24};
+            const RGB darkInk = disp_.hasColorPanel() ? RGB{22, 22, 24} : RGB{0, 0, 0};
+            const RGB bg = active ? darkInk : RGB{255, 255, 255};
+            const RGB fg = active ? RGB{255, 255, 255} : darkInk;
             gfx_.fillRoundRect(b.rect, 12, bg);
-            gfx_.strokeRoundRect(b.rect, 12, active ? RGB{22, 22, 24} : RGB{188, 188, 192}, 2);
+            gfx_.strokeRoundRect(b.rect, 12, active ? darkInk : RGB{188, 188, 192}, 2);
 
             if (b.action == BtnAction::CycleWidth) {
                 const int cx = b.rect.x + b.rect.w / 2;
@@ -2086,6 +2104,13 @@ private:
                 }
                 return true;
             }
+            // Tap directly on CloseApp (X) exits immediately even while More menu is open
+            if (hitCloseBtn(x, y)) {
+                moreOpen_ = false;
+                menuConfirmDelete_ = false;
+                quitRequested_ = true;
+                return true;
+            }
             // Tap outside popover closes it cleanly
             moreOpen_ = false;
             menuConfirmDelete_ = false;
@@ -2120,18 +2145,56 @@ private:
         }
 
         if (y >= kToolbarH) return false;
-        lastUiTapMs_ = nowMs;
-        handleToolbarTap(x, y);
-        return true;
+        if (handleToolbarTap(x, y)) {
+            lastUiTapMs_ = nowMs;
+            return true;
+        }
+        return false;
     }
 
-    void handleToolbarTap(int x, int y) {
+    Rect expandedBtnRect(const ToolbarBtn& b) const {
+        if (b.action == BtnAction::CloseApp) {
+            // Extend CloseApp all the way to the top-right (or top-left in left-handed mode)
+            // screen edges so corner taps never fall into a dead margin.
+            if (!leftHanded_) {
+                const int lx = std::max(0, b.rect.x - 8);
+                return {lx, 0, disp_.width() - lx, kToolbarH};
+            }
+            return {0, 0, b.rect.x + b.rect.w + 8, kToolbarH};
+        }
+        return {b.rect.x - 3, 0, b.rect.w + 6, kToolbarH};
+    }
+
+    bool hitCloseBtn(int x, int y) const {
         for (const auto& b : buttons_) {
-            if (!b.rect.contains(x, y)) continue;
+            if (b.action == BtnAction::CloseApp && expandedBtnRect(b).contains(x, y)) return true;
+        }
+        return false;
+    }
+
+    bool handleToolbarTap(int x, int y) {
+        const ToolbarBtn* hit = nullptr;
+        for (const auto& b : buttons_) {
+            if (b.rect.contains(x, y)) {
+                hit = &b;
+                break;
+            }
+        }
+        if (!hit) {
+            for (const auto& b : buttons_) {
+                if (expandedBtnRect(b).contains(x, y)) {
+                    hit = &b;
+                    break;
+                }
+            }
+        }
+        if (!hit) return false;
+        const auto& b = *hit;
+        {
             if (b.action == BtnAction::PageOverview) {
                 if (overviewOpen_) closeOverview(true);
                 else openOverview();
-                return;
+                return true;
             }
             const bool wasOverview = overviewOpen_;
             if (wasOverview && b.action != BtnAction::CloseApp) {
@@ -2163,22 +2226,22 @@ private:
                     templateId_ = (templateId_ + 1) % 4;
                     client_->enqueue(wire::encodeSetTemplate(templateId_));
                     redrawAll(RefreshMode::Quality);
-                    return;
-                case BtnAction::Undo: doUndo(true); if (wasOverview) redrawAll(RefreshMode::Quality); return;
-                case BtnAction::Redo: doRedo(true); if (wasOverview) redrawAll(RefreshMode::Quality); return;
-                case BtnAction::Clear: doClear(true); if (wasOverview) redrawAll(RefreshMode::Quality); return;
-                case BtnAction::PagePrev: doPagePrev(true); if (wasOverview && pageIndex_ == 0) redrawAll(RefreshMode::Quality); return;
-                case BtnAction::PageNext: doPageNext(true); return;
-                case BtnAction::PageNew: doPageNew(true); return;
+                    return true;
+                case BtnAction::Undo: doUndo(true); if (wasOverview) redrawAll(RefreshMode::Quality); return true;
+                case BtnAction::Redo: doRedo(true); if (wasOverview) redrawAll(RefreshMode::Quality); return true;
+                case BtnAction::Clear: doClear(true); if (wasOverview) redrawAll(RefreshMode::Quality); return true;
+                case BtnAction::PagePrev: doPagePrev(true); if (wasOverview && pageIndex_ == 0) redrawAll(RefreshMode::Quality); return true;
+                case BtnAction::PageNext: doPageNext(true); return true;
+                case BtnAction::PageNew: doPageNew(true); return true;
                 case BtnAction::MoreMenu:
                     moreOpen_ = !moreOpen_;
                     menuConfirmDelete_ = false;
                     lastClockStr_ = formatClockHHMM();
                     syncWetInkTool();
                     redrawAll(RefreshMode::FastUi);
-                    return;
-                case BtnAction::CloseApp: quitRequested_ = true; return;
-                default: return;
+                    return true;
+                case BtnAction::CloseApp: quitRequested_ = true; return true;
+                default: return false;
             }
             syncWetInkTool();
             if (tool_ != 5) {
@@ -2189,7 +2252,7 @@ private:
             } else {
                 redrawToolbar(RefreshMode::FastUi);
             }
-            return;
+            return true;
         }
     }
 
@@ -2468,6 +2531,9 @@ private:
         }
 
         // Track proximity, rubber-end, and side-button state
+        if (e.type == PenEvent::Type::Down || e.type == PenEvent::Type::Move || e.type == PenEvent::Type::Up) {
+            lastPenTouchMs_ = e.t_ms;
+        }
         if (e.type == PenEvent::Type::Near || e.type == PenEvent::Type::Down || e.type == PenEvent::Type::Move) {
             penInRange_ = true;
             if (e.eraser != penEraserNear_ || e.button != penButtonNear_) {
@@ -2567,6 +2633,7 @@ private:
                 activeStrokeDirty_ = {};
                 const bool wetDrawingThis = (wet_ != nullptr) && (effTool != 1);
                 if (!wetDrawingThis) {
+                    if (effTool != 1) disp_.setStylusStroke(true);
                     Rect r = drawLocalStroke(activeStroke_);
                     activeStrokeDirty_.unite(r);
                     disp_.present(gfx_, r, effTool == 1 ? RefreshMode::Highlight : RefreshMode::Ink);
@@ -2616,7 +2683,10 @@ private:
                 Rect finalDirty = activeStrokeDirty_;
                 const bool wasHi = (activeStroke_.tool == 1);
                 const bool wasSnapped = strokeSnapped_;
-                const bool needsColorSettle = disp_.hasColorPanel() && (activeStroke_.color != 0 || wasHi);
+                const bool wetDrawingThis = (wet_ != nullptr) && !wasHi;
+                const bool needsSettle =
+                    (disp_.hasColorPanel() && (activeStroke_.color != 0 || wasHi)) ||
+                    (!wetDrawingThis && !wasHi);
                 activeStroke_.recomputeBBox();
                 page().strokes.push_back(std::move(activeStroke_));
                 if (wasSnapped) {
@@ -2632,13 +2702,17 @@ private:
                     disp_.present(gfx_, pendingInkDirty_, RefreshMode::Ink);
                     pendingInkDirty_ = {};
                 }
+                disp_.setStylusStroke(false);
                 if (!pendingHiDirty_.empty()) {
                     disp_.present(gfx_, pendingHiDirty_, RefreshMode::Highlight);
                     pendingHiDirty_ = {};
                 }
-                if (needsColorSettle && !finalDirty.empty() && !wasSnapped) {
-                    pendingColorSettle_.unite(finalDirty);
+                if (needsSettle && !finalDirty.empty() && !wasSnapped) {
+                    const Rect padded{finalDirty.x - 4, finalDirty.y - 4, finalDirty.w + 8, finalDirty.h + 8};
+                    pendingColorSettle_.unite(padded);
                 }
+            } else {
+                disp_.setStylusStroke(false);
             }
         }
     }
@@ -2738,6 +2812,7 @@ private:
     bool penEraserNear_ = false;
     bool penButtonNear_ = false;
     int64_t lastPenEventMs_ = 0;
+    int64_t lastPenTouchMs_ = 0;
     int64_t lastUiTapMs_ = 0;
     bool quitRequested_ = false;
 };

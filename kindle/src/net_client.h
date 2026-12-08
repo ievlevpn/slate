@@ -66,9 +66,9 @@ private:
     void wakeNet();
     void notifyUi();
     int openSocket();
-    static int connectRaw(const std::string& host, uint16_t port);
-    static int connectViaSocks5(const std::string& proxyHost, uint16_t proxyPort,
-                                const std::string& targetHost, uint16_t targetPort);
+    int connectRaw(const std::string& host, uint16_t port);
+    int connectViaSocks5(const std::string& proxyHost, uint16_t proxyPort,
+                         const std::string& targetHost, uint16_t targetPort);
     static bool sendAll(int fd, const uint8_t* data, size_t len);
     static bool recvAll(int fd, uint8_t* data, size_t len);
 
@@ -83,6 +83,7 @@ private:
     bool stop_ = false;
     bool sending_ = false;
 
+    std::atomic<bool> stopRequested_{false};
     std::atomic<bool> connected_{false};
     std::atomic<bool> everConnected_{false};
     std::atomic<int64_t> lastConnectedMs_{0};

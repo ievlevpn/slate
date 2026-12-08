@@ -10,6 +10,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -174,11 +175,13 @@ void NetClient::clearNotify() { drainPipe(uiPipe_[0]); }
 
 void NetClient::start() {
     stop_ = false;
+    stopRequested_.store(false);
     lastConnectedMs_.store(steadyMs());
     thread_ = std::thread(&NetClient::run, this);
 }
 
 void NetClient::stop() {
+    stopRequested_.store(true);
     {
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = true;
@@ -249,6 +252,7 @@ bool NetClient::recvAll(int fd, uint8_t* data, size_t len) {
 }
 
 int NetClient::connectRaw(const std::string& host, uint16_t port) {
+    if (stopRequested_.load()) return -1;
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -260,10 +264,51 @@ int NetClient::connectRaw(const std::string& host, uint16_t port) {
 
     int fd = -1;
     for (addrinfo* p = res; p; p = p->ai_next) {
+        if (stopRequested_.load()) break;
         fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (fd < 0) continue;
         tuneSocket(fd);
-        if (::connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
+
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+        int rc = ::connect(fd, p->ai_addr, p->ai_addrlen);
+        if (rc == 0) {
+            if (flags >= 0) ::fcntl(fd, F_SETFL, flags);
+            break;
+        }
+        if (errno == EINPROGRESS) {
+            pollfd pfds[2] = {};
+            pfds[0].fd = fd;
+            pfds[0].events = POLLOUT;
+            pfds[1].fd = netPipe_[0];
+            pfds[1].events = POLLIN;
+            const nfds_t nfds = (netPipe_[0] >= 0) ? 2 : 1;
+            const int64_t deadline = steadyMs() + 3000;
+            bool connectedOk = false;
+            while (!stopRequested_.load()) {
+                const int64_t rem = deadline - steadyMs();
+                if (rem <= 0) break;
+                int pr = ::poll(pfds, nfds, static_cast<int>(rem));
+                if (pr <= 0) break;
+                if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+                    drainPipe(netPipe_[0]);
+                    if (stopRequested_.load()) break;
+                }
+                if (pfds[0].revents & (POLLOUT | POLLERR | POLLHUP)) {
+                    int soErr = 0;
+                    socklen_t slen = sizeof(soErr);
+                    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &slen) == 0 && soErr == 0) {
+                        connectedOk = true;
+                    }
+                    break;
+                }
+            }
+            if (connectedOk) {
+                if (flags >= 0) ::fcntl(fd, F_SETFL, flags);
+                break;
+            }
+        }
         ::close(fd);
         fd = -1;
     }

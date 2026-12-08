@@ -3,6 +3,7 @@
 // for Kindle Scribe / Scribe Colorsoft.
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "canvas_gfx.h"
@@ -16,9 +17,9 @@ typedef struct _XGC* GC;
 namespace slate {
 
 enum class RefreshMode {
-    Ink,        // WFM_A2 (~100 ms fastest 1-bit ink, zero boxes on pure white)
-    Highlight,  // WFM_GL16 (smooth translucent highlighter without 1-bit A2 trails)
-    FastUi,     // WFM_DU / GL16 (snappy toolbar button update)
+    Ink,        // WFM_DU on MTK / WFM_A2 on legacy (~100-150 ms live ink)
+    Highlight,  // WFM_GL16 (smooth translucent highlighter without 1-bit trails)
+    FastUi,     // WFM_GL16 (crisp grayscale UI without WFM_DU non-B&W pixel drops)
     Quality,    // WFM_GL16 / WFM_GCC16 (crisp dry ink + vibrant Colorsoft colors)
     Full,       // Flashing WFM_GC16 / WFM_GCC16 (clears all ghosting)
 };
@@ -41,8 +42,15 @@ public:
     int width() const { return w_; }
     int height() const { return h_; }
     bool hasColorPanel() const { return hasColorPanel_; }
+    bool isMtk() const { return isMtk_; }
+    const std::string& deviceName() const { return deviceName_; }
     Window window() const { return win_; }
     int x11Fd() const;
+
+    // Enable MTK hardware non-colliding stylus refresh mode during live software ink strokes.
+    void enableMtkStylusMode();
+    void setStylusStroke(bool active);
+    void closeWindow();
 
     void present(const CanvasGfx& gfx, Rect rect, RefreshMode mode);
     std::vector<TouchEvent> pollX11(bool& exposed, bool& resized, bool& closed);
@@ -50,6 +58,9 @@ public:
 private:
     void initBacking();
     void freeBacking();
+    void updateOrigin();
+    void beginStylusMode();
+    void endStylusMode();
 
     Display* dpy_ = nullptr;
     Window win_ = 0;
@@ -63,9 +74,15 @@ private:
     int fb_ = -1;
     bool fbOk_ = false;
     bool hasColorPanel_ = false;
+    bool isMtk_ = false;
+    bool stylusSupported_ = false;
+    bool stylusModeActive_ = false;
+    bool stylusStrokeWanted_ = false;
+    std::string deviceName_;
     bool x32_ = false;
     int64_t lastColorRefreshMs_ = 0;
     unsigned long rmask_ = 0, gmask_ = 0, bmask_ = 0;
+    int originX_ = 0, originY_ = 0;
     int horiOrigin_ = 0, vertOrigin_ = 0, vertOffset_ = 0;
 
     int w_ = 1860, h_ = 2480;

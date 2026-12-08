@@ -6,6 +6,7 @@
 #include <sys/sem.h>
 #include <unistd.h>
 
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -152,6 +153,7 @@ bool WetInk::connect(unsigned long window, int x, int y, int w, int h) {
 }
 
 void WetInk::setThickness(float t) {
+    if (connected_.load() && std::fabs(t - thickness_) < 1e-3f) return;
     thickness_ = t;
     if (!connected_.load()) return;
     unsigned char m[5] = {0};
