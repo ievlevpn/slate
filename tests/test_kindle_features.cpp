@@ -186,6 +186,23 @@ void testTouchGestures() {
     up(0, 3100);
     up(1, 3100);
     assert(syn(3100) == TouchGesture::None);
+
+    // 7. Arbitrary ignore rect for Left/Right/Bottom movable toolbar!
+    rec.setIgnoreRect(0, 0, 104, 2480);  // Left toolbar
+    down(0, 14, 50, 800, 3500);
+    down(1, 15, 70, 900, 3500);
+    syn(3500);
+    up(0, 3600);
+    up(1, 3600);
+    assert(syn(3600) == TouchGesture::None);
+
+    // Same top band (y = 40) is now active canvas when toolbar is on Left!
+    down(0, 16, 800, 40, 4000);
+    down(1, 17, 900, 50, 4000);
+    syn(4000);
+    up(0, 4100);
+    up(1, 4100);
+    assert(syn(4100) == TouchGesture::TwoFingerTap);
 }
 
 }  // namespace

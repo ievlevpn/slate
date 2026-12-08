@@ -31,8 +31,16 @@ class TouchGestureRecognizer {
 public:
     void setMapping(const PenMapping& m) { map_ = m; }
     void setIgnoreBand(int minY, int maxY) {
-        ignoreMinY_ = minY;
-        ignoreMaxY_ = maxY;
+        ignoreX0_ = -1000000;
+        ignoreY0_ = minY;
+        ignoreX1_ = 1000000;
+        ignoreY1_ = maxY;
+    }
+    void setIgnoreRect(int x, int y, int w, int h) {
+        ignoreX0_ = x;
+        ignoreY0_ = y;
+        ignoreX1_ = x + w;
+        ignoreY1_ = y + h;
     }
     void suppressUntil(int64_t t_ms) {
         if (t_ms > suppressUntilMs_) suppressUntilMs_ = t_ms;
@@ -56,8 +64,10 @@ private:
     TouchGesture evaluate(int64_t t_ms);
 
     PenMapping map_{};
-    int ignoreMinY_ = 0;
-    int ignoreMaxY_ = 0;
+    int ignoreX0_ = 0;
+    int ignoreY0_ = 0;
+    int ignoreX1_ = 0;
+    int ignoreY1_ = 0;
     int64_t suppressUntilMs_ = 0;
 
     int curSlot_ = 0;

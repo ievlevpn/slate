@@ -298,7 +298,8 @@ sync_kindle_if_needed() {
     ensure_kindle_binary_local
     local want got
     want="$(local_binary_hash)"
-    got="$(ssh -o ConnectTimeout=8 "$KINDLE_HOST" 'cat /mnt/us/slate/.stamp 2>/dev/null || true' 2>/dev/null || true)"
+    echo "[slate] checking $KINDLE_HOST..."
+    got="$(ssh -o ConnectTimeout=8 "$KINDLE_HOST" 'cat /mnt/us/slate/.stamp 2>/dev/null || true' || true)"
     if [[ "$got" != "$want" ]]; then
         echo "[slate] syncing updated Slate binary to $KINDLE_HOST..."
         deploy_to_kindle

@@ -55,6 +55,8 @@ export class BoardView {
 
     this.boardW = 800;
     this.boardH = 600;
+    this.refW = 800;
+    this.refH = 600;
     this.dpr = Math.min(window.devicePixelRatio || 1, 2.5);
     this.presentation = this.isStage;
     this._imageCache = new Map();
@@ -72,11 +74,22 @@ export class BoardView {
     requestAnimationFrame((t) => this._renderFx(t));
   }
 
-  effectiveAspect() {
+  pageAspect(page) {
+    const rot = this.store.view.rotation || 0;
+    if (page && typeof page.aspect === "number" && page.aspect >= 0.35 && page.aspect <= 3.0) {
+      return (rot % 2 === 1) ? (1 / page.aspect) : page.aspect;
+    }
     const dw = Math.max(1, this.store.device.width || 1860);
     const dh = Math.max(1, this.store.device.height || 2480);
-    const rot = this.store.view.rotation || 0;
     return (rot % 2 === 1) ? (dh / dw) : (dw / dh);
+  }
+
+  effectiveAspect() {
+    return this.pageAspect(this.store.page);
+  }
+
+  refAspect() {
+    return this.pageAspect(this.store.prevPage || this.store.page);
   }
 
   isDualVisible() {
@@ -108,33 +121,45 @@ export class BoardView {
 
     const availW = Math.max(260, window.innerWidth - padX - gap);
     const availH = Math.max(240, window.innerHeight - padY);
-    const aspect = this.effectiveAspect();
+    const liveAspect = this.effectiveAspect();
+    const refAspect = this.refAspect();
 
-    let singleW = dual ? availW / 2 : availW;
-    let singleH = singleW / aspect;
-    if (singleH > availH) {
-      singleH = availH;
-      singleW = singleH * aspect;
+    if (dual) {
+      const totalAspect = refAspect + liveAspect;
+      const h = Math.min(availH, availW / Math.max(0.2, totalAspect));
+      this.boardH = Math.max(160, Math.round(h));
+      this.refH = this.boardH;
+      this.boardW = Math.max(140, Math.round(h * liveAspect));
+      this.refW = Math.max(140, Math.round(h * refAspect));
+    } else {
+      let singleW = availW;
+      let singleH = singleW / liveAspect;
+      if (singleH > availH) {
+        singleH = availH;
+        singleW = singleH * liveAspect;
+      }
+      this.boardW = Math.max(160, Math.round(singleW));
+      this.boardH = Math.max(160, Math.round(singleH));
+      this.refW = this.boardW;
+      this.refH = this.boardH;
     }
 
-    this.boardW = Math.max(160, Math.round(singleW));
-    this.boardH = Math.max(160, Math.round(singleH));
+    this.refPaneEl.style.width = `${this.refW}px`;
+    this.refPaneEl.style.height = `${this.refH}px`;
+    this.livePaneEl.style.width = `${this.boardW}px`;
+    this.livePaneEl.style.height = `${this.boardH}px`;
 
-    for (const pane of [this.refPaneEl, this.livePaneEl]) {
-      pane.style.width = `${this.boardW}px`;
-      pane.style.height = `${this.boardH}px`;
+    for (const c of [this.ref.bg, this.ref.ink]) {
+      c.width = Math.round(this.refW * this.dpr);
+      c.height = Math.round(this.refH * this.dpr);
     }
-
-    const canvases = [
-      this.ref.bg,
-      this.ref.ink,
+    for (const c of [
       this.live.bg,
       this.live.ink,
       this.live.fx,
       this._liveHiCache,
       this._liveInkCache,
-    ];
-    for (const c of canvases) {
+    ]) {
       c.width = Math.round(this.boardW * this.dpr);
       c.height = Math.round(this.boardH * this.dpr);
     }
@@ -167,7 +192,7 @@ export class BoardView {
     return img;
   }
 
-  _drawLayers(ctx, layers, themeName) {
+  _drawLayers(ctx, layers, themeName, boardW = this.boardW, boardH = this.boardH) {
     if (!layers || !layers.length) return;
     const theme = getTheme(themeName);
     for (const ly of layers) {
@@ -179,10 +204,10 @@ export class BoardView {
         img = this._getBackdropImage(ly.src);
       }
       if (img && img.complete && img.naturalWidth > 0) {
-        const bx = (ly.x || 0) * this.boardW;
-        const by = (ly.y || 0) * this.boardH;
-        const bw = (ly.w || 0.35) * this.boardW;
-        const bh = (ly.h || 0.2) * this.boardH;
+        const bx = (ly.x || 0) * boardW;
+        const by = (ly.y || 0) * boardH;
+        const bw = (ly.w || 0.35) * boardW;
+        const bh = (ly.h || 0.2) * boardH;
         // Always preserve exact natural aspect ratio so equations & screenshots are NEVER squashed!
         const scale = Math.min(bw / img.naturalWidth, bh / img.naturalHeight);
         const dw = img.naturalWidth * scale;
@@ -290,8 +315,8 @@ export class BoardView {
     if (this.isDualVisible()) {
       const refPage = this.store.prevPage;
       const refImg = this._getBackdropImage(refPage?.backdrop);
-      renderPageBackground(this.ref.bgCtx, this.boardW, this.boardH, theme, template, refImg, !!chalkifySlides);
-      this._drawLayers(this.ref.bgCtx, refPage?.layers, theme);
+      renderPageBackground(this.ref.bgCtx, this.refW, this.refH, theme, template, refImg, !!chalkifySlides);
+      this._drawLayers(this.ref.bgCtx, refPage?.layers, theme, this.refW, this.refH);
       if (this.refTagEl) {
         const leftIdx = this.store.leftPageIndex;
         const isPinned = this.store.pinnedPageIndex !== null && leftIdx === this.store.pinnedPageIndex;
@@ -415,10 +440,10 @@ export class BoardView {
     ctx.restore();
     const strokes = this.store.prevPage?.strokes || [];
     for (const s of strokes) {
-      if (s.tool === "highlighter") drawStroke(ctx, s, rot, this.boardW, this.boardH, theme);
+      if (s.tool === "highlighter") drawStroke(ctx, s, rot, this.refW, this.refH, theme);
     }
     for (const s of strokes) {
-      if (s.tool !== "highlighter") drawStroke(ctx, s, rot, this.boardW, this.boardH, theme);
+      if (s.tool !== "highlighter") drawStroke(ctx, s, rot, this.refW, this.refH, theme);
     }
   }
 
@@ -572,13 +597,20 @@ export class BoardView {
 
   _bindStore() {
     let prevAspect = this.effectiveAspect();
+    let prevRefAspect = this.refAspect();
     let prevDual = this.isDualVisible();
 
     const syncLayout = (forceRender = true) => {
       const a = this.effectiveAspect();
+      const ra = this.refAspect();
       const d = this.isDualVisible();
-      if (Math.abs(a - prevAspect) > 0.005 || d !== prevDual) {
+      if (
+        Math.abs(a - prevAspect) > 0.005 ||
+        (d && Math.abs(ra - prevRefAspect) > 0.005) ||
+        d !== prevDual
+      ) {
         prevAspect = a;
+        prevRefAspect = ra;
         prevDual = d;
         this.resize();
       } else if (forceRender) {
@@ -589,6 +621,7 @@ export class BoardView {
     this.store.on("snapshot", () => {
       document.body.dataset.theme = this.store.view.theme;
       prevAspect = this.effectiveAspect();
+      prevRefAspect = this.refAspect();
       prevDual = this.isDualVisible();
       this.resize();
     });
@@ -621,7 +654,7 @@ export class BoardView {
     });
 
     this.store.on("page_state", ({ slideDir }) => {
-      this.renderAll();
+      syncLayout(true);
       if (slideDir) this.animateSlide(slideDir);
     });
   }

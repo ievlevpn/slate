@@ -189,6 +189,138 @@ class LiveServerTests(unittest.IsolatedAsyncioTestCase):
             ws_w.close()
             await ws_w.wait_closed()
 
+    async def test_native_landscape_resets_browser_rotation(self) -> None:
+        ws_r, ws_w = await ws_connect("127.0.0.1", self.server.http_port)
+        try:
+            await ws_recv_json(ws_r)  # initial snapshot
+            # Simulate a stale manual browser rotation from a previous session
+            await ws_send_json(ws_w, {"type": "set_view", "view": {"rotation": 1}})
+            rot_ev = await ws_recv_json(ws_r)
+            self.assertEqual(rot_ev["view"]["rotation"], 1)
+
+            dev_r, dev_w = await asyncio.open_connection("127.0.0.1", self.server.tcp_port)
+            try:
+                # Native standalone connect clears stale browser rotation
+                dev_w.write(pack_hello(1860, 2376, 4095, "Kindle Scribe", shadow=False))
+                await dev_w.drain()
+                ev1 = await ws_recv_json(ws_r)
+                ev2 = await ws_recv_json(ws_r)
+                self.assertEqual(ev1["type"], "device")
+                self.assertEqual(ev2["type"], "view")
+                self.assertEqual(ev2["view"]["rotation"], 0)
+
+                # User manually rotates in browser, then Kindle switches to landscape -> resets to 0
+                await ws_send_json(ws_w, {"type": "set_view", "view": {"rotation": 1}})
+                self.assertEqual((await ws_recv_json(ws_r))["view"]["rotation"], 1)
+
+                dev_w.write(struct.pack("<BHH", ss.MSG_SET_CANVAS, 2480, 1756))
+                await dev_w.drain()
+                ev3 = await ws_recv_json(ws_r)
+                ev4 = await ws_recv_json(ws_r)
+                self.assertEqual(ev3["type"], "device")
+                self.assertEqual((ev3["device"]["width"], ev3["device"]["height"]), (2480, 1756))
+                self.assertEqual(ev4["type"], "view")
+                self.assertEqual(ev4["view"]["rotation"], 0)
+            finally:
+                dev_w.close()
+                await dev_w.wait_closed()
+        finally:
+            ws_w.close()
+            await ws_w.wait_closed()
+
+    async def test_per_page_aspect_legacy_sync_and_mixed_pdf(self) -> None:
+        import re
+        from slate.pdf_export import export_board_to_pdf
+
+        # Simulate loading a legacy session (no "aspect" field): page 0 has strokes, page 1 is blank
+        b = self.server.board
+        b.load_from_storage(
+            {
+                "id": "legacy-lec",
+                "title": "Legacy Portrait Lecture",
+                "currentIndex": 0,
+                "pages": [
+                    {
+                        "id": 1,
+                        "strokes": [
+                            {
+                                "id": 1,
+                                "tool": "pen",
+                                "color": 0,
+                                "width": 2.8,
+                                "points": [[0.2, 0.2, 0.7], [0.6, 0.4, 0.7]],
+                            }
+                        ],
+                    },
+                    {"id": 2, "strokes": []},
+                ],
+            }
+        )
+        self.assertEqual(b.pages[0].aspect, 0.78)
+        self.assertIsNone(b.pages[1].aspect)
+
+        async def read_sync_page_aspect(reader: asyncio.StreamReader) -> tuple[int, int]:
+            head = await asyncio.wait_for(reader.readexactly(5), timeout=2.0)
+            mtype, plen = struct.unpack("<BI", head)
+            self.assertEqual(mtype, ss.MSG_SYNC_PAGE)
+            payload = await asyncio.wait_for(reader.readexactly(plen), timeout=2.0)
+            self.assertGreaterEqual(len(payload), 14)
+            magic, flags, aspect_x1000 = struct.unpack("<BBH", payload[-4:])
+            self.assertEqual((magic, flags), (0xA5, 0x01))
+            pidx = struct.unpack("<H", payload[:2])[0]
+            return pidx, aspect_x1000
+
+        # Connect Kindle in LANDSCAPE (2648x1882 -> aspect 1.407)
+        dev_r, dev_w = await asyncio.open_connection("127.0.0.1", self.server.tcp_port)
+        try:
+            dev_w.write(pack_hello(2648, 1882, 4095, "Kindle Scribe Colorsoft", shadow=False))
+            await dev_w.drain()
+
+            # Page 0 is legacy portrait -> SYNC_PAGE sends aspect_x1000 == 780 (NOT stretched!)
+            pidx, a1000 = await read_sync_page_aspect(dev_r)
+            self.assertEqual((pidx, a1000), (0, 780))
+
+            # Switch to blank page 1 -> SYNC_PAGE sends aspect_x1000 == 0 (auto/landscape)
+            dev_w.write(struct.pack("<B", ss.MSG_CTRL_PAGE_NEXT))
+            await dev_w.drain()
+            pidx1, a1000_1 = await read_sync_page_aspect(dev_r)
+            self.assertEqual((pidx1, a1000_1), (1, 0))
+
+            # Write a stroke on page 1 while in landscape -> locks page 1 aspect to ~1.407
+            dev_w.write(pack_pen(ss.MSG_PEN_DOWN, 0.1, 0.5, 0.7, 0, 100))
+            dev_w.write(pack_pen(ss.MSG_PEN_MOVE, 0.9, 0.5, 0.7, 0, 110))
+            dev_w.write(pack_pen(ss.MSG_PEN_UP, 0.9, 0.5, 0.0, 0, 120))
+            await dev_w.drain()
+            # Give server loop a tick to process pen frames
+            for _ in range(20):
+                if b.pages[1].strokes:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertIsNotNone(b.pages[1].aspect)
+            self.assertAlmostEqual(b.pages[1].aspect or 0.0, 2648 / 1882, places=3)
+
+            # Export PDF of mixed portrait (page 0) + landscape (page 1) deck
+            pdf = export_board_to_pdf(b)
+            boxes = re.findall(rb"/MediaBox \[0 0 ([0-9.]+) ([0-9.]+)\]", pdf)
+            self.assertEqual(len(boxes), 2)
+            w0, h0 = float(boxes[0][0]), float(boxes[0][1])
+            w1, h1 = float(boxes[1][0]), float(boxes[1][1])
+            self.assertLess(w0, h0)     # Page 0 is portrait
+            self.assertGreater(w1, h1)  # Page 1 is landscape
+
+            # Clear page 1 resets aspect to None; Undo restores landscape aspect!
+            b.clear_page()
+            self.assertIsNone(b.pages[1].aspect)
+            b.undo()
+            self.assertAlmostEqual(b.pages[1].aspect or 0.0, 2648 / 1882, places=3)
+
+            # Manual toggle via set_page_aspect switches page 0 from portrait to landscape
+            b.set_page_aspect(0, orientation="landscape")
+            self.assertGreater(b.pages[0].aspect or 0.0, 1.0)
+        finally:
+            dev_w.close()
+            await dev_w.wait_closed()
+
     async def test_native_sync_page_hydration_and_pdf_endpoint(self) -> None:
         # Pre-populate a 2-page lecture (as if resuming last week's session)
         b = self.server.board
@@ -493,9 +625,9 @@ class LiveServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(t1, ss.MSG_SYNC_OVERVIEW)
             total, cur, off, card_cnt = struct.unpack("<HHHH", p1[:8])
             self.assertEqual((total, cur, off, card_cnt), (3, 2, 0, 3))
-            # Verify first card has index=0, label="Theorem 1", 1 stroke
+            # Verify first card has index=0, portrait flag (0x04), label="Theorem 1", 1 stroke
             c_idx, c_flags, lbl_len, s_cnt = struct.unpack("<HBBH", p1[8:14])
-            self.assertEqual((c_idx, c_flags, s_cnt), (0, 0, 1))
+            self.assertEqual((c_idx, c_flags, s_cnt), (0, 0x04, 1))
             self.assertEqual(p1[14 : 14 + lbl_len].decode("ascii"), "Theorem 1")
 
             # 2. Jump directly to page 0 via MSG_PAGE_GOTO (0x26)

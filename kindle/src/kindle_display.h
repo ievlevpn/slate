@@ -50,7 +50,11 @@ public:
     // Enable MTK hardware non-colliding stylus refresh mode during live software ink strokes.
     void enableMtkStylusMode();
     void setStylusStroke(bool active);
+    void setOrientation(bool landscape);
+    int64_t lastPresentMs() const { return lastPresentMs_; }
     void closeWindow();
+
+    static void emergencyOff();
 
     void present(const CanvasGfx& gfx, Rect rect, RefreshMode mode);
     std::vector<TouchEvent> pollX11(bool& exposed, bool& resized, bool& closed);
@@ -59,6 +63,9 @@ private:
     void initBacking();
     void freeBacking();
     void updateOrigin();
+    void initDirectFb();
+    bool canDirectFb(Rect r) const;
+    void blitDirectFb(const CanvasGfx& gfx, Rect r);
     void beginStylusMode();
     void endStylusMode();
 
@@ -75,15 +82,26 @@ private:
     bool fbOk_ = false;
     bool hasColorPanel_ = false;
     bool isMtk_ = false;
+    bool fbInverted_ = false;
     bool stylusSupported_ = false;
     bool stylusModeActive_ = false;
     bool stylusStrokeWanted_ = false;
+    Rect stylusXDirty_{};
+    unsigned char* fbPtr_ = nullptr;
+    size_t fbSize_ = 0;
+    int fbLineLen_ = 0;
+    int fbBpp_ = 0;
+    int fbXres_ = 0, fbYres_ = 0;
+    unsigned int fbRShift_ = 16, fbGShift_ = 8, fbBShift_ = 0;
+    uint32_t fbAlphaMask_ = 0;
     std::string deviceName_;
     bool x32_ = false;
     int64_t lastColorRefreshMs_ = 0;
+    int64_t lastPresentMs_ = 0;
     unsigned long rmask_ = 0, gmask_ = 0, bmask_ = 0;
     int originX_ = 0, originY_ = 0;
     int horiOrigin_ = 0, vertOrigin_ = 0, vertOffset_ = 0;
+    int viewW_ = 0, viewH_ = 0;
 
     int w_ = 1860, h_ = 2480;
     uint8_t* pix8Ptr_ = nullptr;

@@ -204,15 +204,7 @@ def export_board_to_pdf(
 
     dw = max(1, int(board.device.get("width", 1860)))
     dh = max(1, int(board.device.get("height", 2480)))
-    aspect = (dh / dw) if (rotation % 2 == 1) else (dw / dh)
-    # Standard US-Letter / A4-like point scale (~612 x 792 pt portrait or ~792 x 594 landscape)
-    if aspect >= 1.0:
-        page_w = 792.0
-        page_h = round(792.0 / aspect, 2)
-    else:
-        page_h = 792.0
-        page_w = round(792.0 * aspect, 2)
-    min_dim = min(page_w, page_h)
+    default_aspect = dw / dh
 
     objects: list[bytes] = []
 
@@ -295,6 +287,16 @@ def export_board_to_pdf(
     pal = theme["palette"]
 
     for p_idx, page in selected_pages:
+        raw_aspect = page.aspect if (page.aspect is not None and 0.35 <= page.aspect <= 3.0) else default_aspect
+        aspect = (1.0 / raw_aspect) if (rotation % 2 == 1) else raw_aspect
+        if aspect >= 1.0:
+            page_w = 792.0
+            page_h = round(792.0 / aspect, 2)
+        else:
+            page_h = 792.0
+            page_w = round(792.0 * aspect, 2)
+        min_dim = min(page_w, page_h)
+
         ops: list[str] = []
         # Background fill
         ops.append(f"{bg[0]:.3f} {bg[1]:.3f} {bg[2]:.3f} rg 0 0 {page_w:.2f} {page_h:.2f} re f")

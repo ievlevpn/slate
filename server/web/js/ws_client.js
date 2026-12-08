@@ -24,7 +24,7 @@ export class SlateStore {
     this.pageCount = 1;
     this.pinnedPageIndex = null;
     this.leftPageIndex = null;
-    this.page = { id: 1, strokes: [], backdrop: null, bookmark: null, layers: [], canUndo: false, canRedo: false };
+    this.page = { id: 1, strokes: [], backdrop: null, bookmark: null, layers: [], aspect: null, canUndo: false, canRedo: false };
     this.prevPage = null;
     this.pages = [this.page];
     this.activeStroke = null;
@@ -149,6 +149,10 @@ export class SlateStore {
         break;
       case "stroke_start":
         this.activeStroke = msg.stroke;
+        if (typeof msg.pageAspect === "number" && msg.pageAspect > 0) {
+          this.page.aspect = msg.pageAspect;
+          this._syncCurrentIntoPages();
+        }
         this.hover = null;
         this.emit("stroke_start", msg.stroke);
         break;
@@ -164,6 +168,10 @@ export class SlateStore {
           finished = this.activeStroke;
           this.page.strokes.push(finished);
           this.activeStroke = null;
+          this._syncCurrentIntoPages();
+        }
+        if (typeof msg.pageAspect === "number" && msg.pageAspect > 0) {
+          this.page.aspect = msg.pageAspect;
           this._syncCurrentIntoPages();
         }
         this.page.canUndo = !!msg.canUndo;
@@ -184,6 +192,10 @@ export class SlateStore {
         this.emit("ink_dirty");
         break;
       case "history":
+        if (typeof msg.pageAspect === "number" && msg.pageAspect > 0) {
+          this.page.aspect = msg.pageAspect;
+          this._syncCurrentIntoPages();
+        }
         this.page.canUndo = !!msg.canUndo;
         this.page.canRedo = !!msg.canRedo;
         this.emit("history");

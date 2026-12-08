@@ -236,7 +236,13 @@ class SlateServer:
                 f"{'shadow' if shadow else 'standalone'}, {'color' if color_panel else 'bw'}) from {peer}"
             )
             ev = self.board.set_device_connected(name, width, height, max_p, shadow, color=color_panel)
-            await self.broadcast([ev])
+            out_events = [ev]
+            # In native standalone mode the Kindle already rotates its own canvas and sends
+            # coordinates in screen orientation; clear any stale manual browser rotation so
+            # portrait/landscape in the viewer always matches the Kindle!
+            if not shadow and self.board.view.get("rotation", 0) != 0:
+                out_events.append(self.board.update_view({"rotation": 0}))
+            await self.broadcast(out_events)
             if not shadow:
                 await self._sync_page_to_device()
 
@@ -255,7 +261,16 @@ class SlateServer:
                 elif msg_type == MSG_SET_CANVAS:
                     raw = await reader.readexactly(4)
                     cw, ch = unpack_canvas_payload(raw)
-                    await self.broadcast([self.board.set_device_canvas(cw, ch)])
+                    was_landscape = self.board.device.get("width", 1) > self.board.device.get("height", 1)
+                    now_landscape = cw > ch
+                    out_events = [self.board.set_device_canvas(cw, ch)]
+                    if (
+                        not shadow
+                        and was_landscape != now_landscape
+                        and self.board.view.get("rotation", 0) != 0
+                    ):
+                        out_events.append(self.board.update_view({"rotation": 0}))
+                    await self.broadcast(out_events)
                     if not shadow and self.board.page.layers:
                         await self._sync_backdrop_to_device()
                 elif msg_type == MSG_DEVICE_STATUS:
@@ -773,8 +788,14 @@ class SlateServer:
             return
 
         want_color = bool(self.board.device.get("color", False))
-        cw = int(self.board.device.get("width", 1860))
-        ch = int(self.board.device.get("height", 2480))
+        cw = max(1, int(self.board.device.get("width", 1860)))
+        ch = max(1, int(self.board.device.get("height", 2480)))
+        page_aspect = self.board.page.aspect
+        if page_aspect is not None and 0.35 <= page_aspect <= 3.0:
+            if cw / ch > page_aspect:
+                cw = max(120, int(round(ch * page_aspect)))
+            else:
+                ch = max(120, int(round(cw / page_aspect)))
         sig = (url if has_backdrop else None, layer_specs, want_color, cw if layer_specs else 0, ch if layer_specs else 0)
         if sig == self._last_synced_backdrop:
             return
@@ -828,6 +849,7 @@ class SlateServer:
             color=self.board.color,
             width=self.board.width,
             strokes=self.board.page.strokes,
+            page_aspect=self.board.page.aspect,
         )
         await self._send_to_device(frame)
         await self._sync_backdrop_to_device()
@@ -870,6 +892,11 @@ class SlateServer:
                 flags |= 0x01
             if self.board.pinned_page_index == idx:
                 flags |= 0x02
+            if p.aspect is not None:
+                if p.aspect < 0.95:
+                    flags |= 0x04  # portrait page
+                elif p.aspect > 1.05:
+                    flags |= 0x08  # landscape page
 
             thumb: tuple[int, int, int, bytes] | None = None
             if (has_backdrop or layer_specs) and self.store is not None:
@@ -1002,6 +1029,16 @@ class SlateServer:
             await self.broadcast(
                 self.board.set_page_bookmark(None if idx is None else int(idx), cmd.get("label"))
             )
+        elif kind == "set_page_aspect":
+            idx = cmd.get("index")
+            events = self.board.set_page_aspect(
+                None if idx is None else int(idx),
+                orientation=cmd.get("orientation"),
+                aspect=cmd.get("aspect"),
+            )
+            if events:
+                await self.broadcast(events)
+                await self._sync_page_to_device()
         elif kind == "add_layer":
             await self.broadcast(self.board.add_layer(cmd.get("layer") or {}))
             await self._sync_backdrop_to_device()

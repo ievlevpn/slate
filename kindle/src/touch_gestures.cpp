@@ -62,7 +62,7 @@ TouchGesture TouchGestureRecognizer::feed(int type, int code, int value, int64_t
             st.start = p;
             st.last = p;
             st.hasStart = true;
-            if (p.y >= ignoreMinY_ && p.y < ignoreMaxY_) {
+            if (p.x >= ignoreX0_ && p.x < ignoreX1_ && p.y >= ignoreY0_ && p.y < ignoreY1_) {
                 cancelled_ = true;
             } else {
                 anyValidStart_ = true;

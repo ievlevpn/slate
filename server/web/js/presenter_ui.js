@@ -295,31 +295,59 @@ function renderThumbnails() {
     c.height = 165;
     const ctx = c.getContext("2d");
     const themeObj = getTheme(view.theme);
+    const getThumbAspect = (pageObj) => {
+      const rot = view.rotation || 0;
+      const raw = (pageObj && typeof pageObj.aspect === "number" && pageObj.aspect >= 0.35 && pageObj.aspect <= 3.0)
+        ? pageObj.aspect
+        : (Math.max(1, store.device.width || 1860) / Math.max(1, store.device.height || 2480));
+      return (rot % 2 === 1) ? (1 / raw) : raw;
+    };
 
     let bgImg = null;
     const layerEntries = [];
     const repaintThumb = () => {
-      renderPageBackground(ctx, 220, 165, view.theme, view.template, bgImg, !!view.chalkifySlides);
+      const curPg = store.pages[idx] || pg;
+      const a = getThumbAspect(curPg);
+      // Aspect-fit page sheet inside 220x165 card so portrait & landscape pages never stretch
+      const boxW = 220, boxH = 165;
+      ctx.fillStyle = view.theme === "paper" ? "#d9dde4" : "#0b0e14";
+      ctx.fillRect(0, 0, boxW, boxH);
+      let pw = boxW, ph = boxH;
+      if (boxW / boxH > a) {
+        ph = boxH;
+        pw = Math.max(40, Math.round(ph * a));
+      } else {
+        pw = boxW;
+        ph = Math.max(40, Math.round(pw / a));
+      }
+      const ox = Math.floor((boxW - pw) * 0.5);
+      const oy = Math.floor((boxH - ph) * 0.5);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(ox, oy, pw, ph);
+      ctx.clip();
+      ctx.translate(ox, oy);
+      renderPageBackground(ctx, pw, ph, view.theme, view.template, bgImg, !!view.chalkifySlides);
       for (const entry of layerEntries) {
         const { ly, img } = entry;
         if (!img || !img.complete || img.naturalWidth <= 0) continue;
-        const bx = (ly.x || 0) * 220;
-        const by = (ly.y || 0) * 165;
-        const bw = (ly.w || 0.35) * 220;
-        const bh = (ly.h || 0.2) * 165;
+        const bx = (ly.x || 0) * pw;
+        const by = (ly.y || 0) * ph;
+        const bw = (ly.w || 0.35) * pw;
+        const bh = (ly.h || 0.2) * ph;
         const sc = Math.min(bw / img.naturalWidth, bh / img.naturalHeight);
         const dw = img.naturalWidth * sc;
         const dh = img.naturalHeight * sc;
         ctx.drawImage(img, bx + (bw - dw) * 0.5, by + (bh - dh) * 0.5, dw, dh);
       }
-      const curPg = store.pages[idx] || pg;
       const strokes = curPg.strokes || [];
       for (const s of strokes) {
-        if (s.tool === "highlighter") drawStroke(ctx, s, view.rotation || 0, 220, 165, view.theme);
+        if (s.tool === "highlighter") drawStroke(ctx, s, view.rotation || 0, pw, ph, view.theme);
       }
       for (const s of strokes) {
-        if (s.tool !== "highlighter") drawStroke(ctx, s, view.rotation || 0, 220, 165, view.theme);
+        if (s.tool !== "highlighter") drawStroke(ctx, s, view.rotation || 0, pw, ph, view.theme);
       }
+      ctx.restore();
     };
     _thumbRepainters.set(idx, repaintThumb);
 
@@ -448,7 +476,21 @@ function renderThumbnails() {
       }
     });
 
-    acts.append(pinBtn, bmBtn, dupBtn, delBtn);
+    const isLand = getThumbAspect(pg) > 1.0;
+    const oriBtn = document.createElement("button");
+    oriBtn.className = "mini-btn";
+    oriBtn.textContent = isLand ? "L" : "P";
+    oriBtn.title = isLand
+      ? "Landscape page — click to switch to Portrait"
+      : "Portrait page — click to switch to Landscape";
+    oriBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const targetOri = isLand ? "portrait" : "landscape";
+      store.send({ type: "set_page_aspect", index: idx, orientation: targetOri });
+      showToast(`Page ${idx + 1} → ${targetOri[0].toUpperCase() + targetOri.slice(1)}`);
+    });
+
+    acts.append(oriBtn, pinBtn, bmBtn, dupBtn, delBtn);
     foot.append(lbl, acts);
     card.append(c);
     if (pg.bookmark) {

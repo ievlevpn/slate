@@ -4,12 +4,15 @@
 #include <X11/Xutil.h>
 #include <X11/extensions/XShm.h>
 #include <fbink.h>
+#include <linux/fb.h>
+#include <sys/ioctl.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <unistd.h>
 
-#include <cstdio>
 #include <chrono>
+#include <csignal>
+#include <cstdio>
 #include <cstring>
 
 namespace slate {
@@ -37,7 +40,19 @@ int onShmErr(Display*, XErrorEvent*) {
     return 0;
 }
 
+volatile sig_atomic_t gStylusFb = -1;
+constexpr unsigned long kMxcfbSetStylusMode = 0x4004464cu;  // _IOW('F', 0x4C, uint32_t)
+
 }  // namespace
+
+void KindleDisplay::emergencyOff() {
+    const int fb = gStylusFb;
+    if (fb >= 0) {
+        gStylusFb = -1;
+        uint32_t mode = 0;
+        ::ioctl(fb, kMxcfbSetStylusMode, &mode);
+    }
+}
 
 KindleDisplay::KindleDisplay() {
     dpy_ = XOpenDisplay(nullptr);
@@ -55,10 +70,13 @@ KindleDisplay::KindleDisplay() {
         fbink_get_state(&cfg, &st);
         hasColorPanel_ = st.has_color_panel;
         isMtk_ = st.is_mtk;
+        fbInverted_ = st.inverted_grayscale;
         deviceName_ = st.device_name;
         horiOrigin_ = st.view_hori_origin;
         vertOrigin_ = st.view_vert_origin;
         vertOffset_ = st.view_vert_offset;
+        viewW_ = static_cast<int>(st.view_width);
+        viewH_ = static_cast<int>(st.view_height);
         std::fprintf(stderr, "[slate] FBInk: %s (%s) %ux%u color=%d mtk=%d\n",
                      st.device_name, st.device_codename, st.view_width, st.view_height,
                      hasColorPanel_ ? 1 : 0, isMtk_ ? 1 : 0);
@@ -144,36 +162,147 @@ void KindleDisplay::updateOrigin() {
     }
 }
 
+void KindleDisplay::initDirectFb() {
+    fbPtr_ = nullptr;
+    fbSize_ = 0;
+    fbLineLen_ = 0;
+    fbBpp_ = 0;
+    fbXres_ = fbYres_ = 0;
+    fbRShift_ = 16;
+    fbGShift_ = 8;
+    fbBShift_ = 0;
+    fbAlphaMask_ = 0;
+    if (!fbOk_ || fb_ < 0 || !isMtk_) return;
+    size_t sz = 0;
+    unsigned char* p = fbink_get_fb_pointer(fb_, &sz);
+    if (!p || sz == 0) return;
+    struct fb_var_screeninfo vinfo {};
+    struct fb_fix_screeninfo finfo {};
+    fbink_get_fb_info(&vinfo, &finfo);
+    if ((vinfo.bits_per_pixel != 32 && vinfo.bits_per_pixel != 8) || finfo.line_length == 0) return;
+    if (vinfo.bits_per_pixel == 8 && fbInverted_) return;
+    const size_t panOff =
+        static_cast<size_t>(vinfo.yoffset) * finfo.line_length +
+        static_cast<size_t>(vinfo.xoffset) * (vinfo.bits_per_pixel / 8);
+    const size_t needed = panOff + static_cast<size_t>(finfo.line_length) * vinfo.yres;
+    if (needed > sz) return;
+    fbPtr_ = p + panOff;
+    fbSize_ = sz - panOff;
+    fbLineLen_ = static_cast<int>(finfo.line_length);
+    fbBpp_ = static_cast<int>(vinfo.bits_per_pixel);
+    fbXres_ = static_cast<int>(vinfo.xres);
+    fbYres_ = static_cast<int>(vinfo.yres);
+    fbRShift_ = vinfo.red.offset;
+    fbGShift_ = vinfo.green.offset;
+    fbBShift_ = vinfo.blue.offset;
+    fbAlphaMask_ =
+        vinfo.transp.length ? (((1u << vinfo.transp.length) - 1u) << vinfo.transp.offset) : 0u;
+    std::fprintf(stderr, "[slate] direct fb0 ready (%dx%d, %d bpp, stride %d, rgb %u/%u/%u)\n",
+                 fbXres_, fbYres_, fbBpp_, fbLineLen_, fbRShift_, fbGShift_, fbBShift_);
+}
+
+bool KindleDisplay::canDirectFb(Rect r) const {
+    if (!fbPtr_) return false;
+    if ((w_ > h_) != (fbXres_ > fbYres_)) return false;
+    return originX_ + r.x >= 0 && originY_ + r.y >= 0 &&
+           originX_ + r.x + r.w <= fbXres_ && originY_ + r.y + r.h <= fbYres_;
+}
+
+void KindleDisplay::blitDirectFb(const CanvasGfx& gfx, Rect r) {
+    const uint8_t* src = gfx.rgbData();
+    const int srcW = gfx.width();
+    const int dstX0 = r.x + originX_;
+    const int dstY0 = r.y + originY_;
+    if (fbBpp_ == 32) {
+        const uint32_t aMask = fbAlphaMask_;
+        const bool mono = !hasColorPanel_;
+        for (int row = 0; row < r.h; ++row) {
+            const uint8_t* srow = src + (static_cast<size_t>(r.y + row) * srcW + r.x) * 3;
+            uint32_t* drow =
+                reinterpret_cast<uint32_t*>(fbPtr_ + static_cast<size_t>(dstY0 + row) * fbLineLen_) + dstX0;
+            if (mono) {
+                for (int x = 0; x < r.w; ++x) {
+                    const uint32_t g =
+                        (77u * srow[x * 3 + 0] + 150u * srow[x * 3 + 1] + 29u * srow[x * 3 + 2]) >> 8;
+                    drow[x] = (g << fbRShift_) | (g << fbGShift_) | (g << fbBShift_) | aMask;
+                }
+            } else {
+                for (int x = 0; x < r.w; ++x) {
+                    drow[x] = (static_cast<uint32_t>(srow[x * 3 + 0]) << fbRShift_) |
+                              (static_cast<uint32_t>(srow[x * 3 + 1]) << fbGShift_) |
+                              (static_cast<uint32_t>(srow[x * 3 + 2]) << fbBShift_) | aMask;
+                }
+            }
+        }
+    } else if (fbBpp_ == 8) {
+        for (int row = 0; row < r.h; ++row) {
+            const uint8_t* srow = src + (static_cast<size_t>(r.y + row) * srcW + r.x) * 3;
+            uint8_t* drow = fbPtr_ + static_cast<size_t>(dstY0 + row) * fbLineLen_ + dstX0;
+            for (int x = 0; x < r.w; ++x) {
+                drow[x] = static_cast<uint8_t>(
+                    (77 * srow[x * 3 + 0] + 150 * srow[x * 3 + 1] + 29 * srow[x * 3 + 2]) >> 8);
+            }
+        }
+    }
+}
+
 void KindleDisplay::enableMtkStylusMode() {
     stylusSupported_ = false;
     if (!fbOk_ || fb_ < 0 || !isMtk_) return;
+    initDirectFb();
     const int rc = fbink_mtk_toggle_pen_mode(fb_, true);
     if (rc >= 0) {
         fbink_mtk_toggle_pen_mode(fb_, false);
         stylusSupported_ = true;
-        std::fprintf(stderr, "[slate] MTK hardware stylus mode enabled\n");
+        std::fprintf(stderr, "[slate] MTK hardware stylus mode enabled%s\n",
+                     fbPtr_ ? " (direct fb0)" : " (X11)");
     }
 }
 
 void KindleDisplay::setStylusStroke(bool active) {
     if (!stylusSupported_) return;
     stylusStrokeWanted_ = active;
-    if (!active) endStylusMode();
+    if (!active && (stylusModeActive_ || !stylusXDirty_.empty())) endStylusMode();
+}
+
+void KindleDisplay::setOrientation(bool landscape) {
+    if (!dpy_ || !win_) return;
+    // lab126 winmgr rotates our window when the title's O: field changes, then sends ConfigureNotify.
+    const char* title = landscape
+                            ? "L:A_N:application_PC:N_ID:org.slate.kindle_O:LR"
+                            : "L:A_N:application_PC:N_ID:org.slate.kindle_O:U";
+    XStoreName(dpy_, win_, title);
+    XFlush(dpy_);
 }
 
 void KindleDisplay::beginStylusMode() {
     if (stylusModeActive_ || !stylusSupported_ || fb_ < 0) return;
     if (fbink_mtk_toggle_pen_mode(fb_, true) >= 0) {
         stylusModeActive_ = true;
+        gStylusFb = fb_;
     } else {
         stylusSupported_ = false;
     }
 }
 
 void KindleDisplay::endStylusMode() {
-    if (!stylusModeActive_) return;
-    if (fb_ >= 0) fbink_mtk_toggle_pen_mode(fb_, false);
-    stylusModeActive_ = false;
+    if (stylusModeActive_) {
+        gStylusFb = -1;
+        if (fb_ >= 0) fbink_mtk_toggle_pen_mode(fb_, false);
+        stylusModeActive_ = false;
+    }
+    if (!stylusXDirty_.empty() && dpy_ && win_ && ximg_) {
+        const Rect sr = stylusXDirty_.clipped(w_, h_);
+        if (!sr.empty()) {
+            if (shmActive_) {
+                XShmPutImage(dpy_, win_, gc_, ximg_, sr.x, sr.y, sr.x, sr.y, sr.w, sr.h, False);
+            } else {
+                XPutImage(dpy_, win_, gc_, ximg_, sr.x, sr.y, sr.x, sr.y, sr.w, sr.h);
+            }
+            XSync(dpy_, False);
+        }
+        stylusXDirty_ = {};
+    }
 }
 
 int KindleDisplay::x11Fd() const {
@@ -277,9 +406,9 @@ void KindleDisplay::present(const CanvasGfx& gfx, Rect rect, RefreshMode mode) {
     rect = rect.clipped(std::min(w_, gfx.width()), std::min(h_, gfx.height()));
     if (rect.empty()) return;
 
+    const int64_t t0 = dispSteadyMs();
     const uint8_t* src = gfx.rgbData();
     const int srcW = gfx.width();
-    const bool colored = hasColorPanel_ && gfx.regionHasColor(rect);
 
     if (x32_) {
         const int rs = maskShift(rmask_), gs = maskShift(gmask_), bs = maskShift(bmask_);
@@ -303,11 +432,38 @@ void KindleDisplay::present(const CanvasGfx& gfx, Rect rect, RefreshMode mode) {
         }
     }
 
+    auto safeRefresh = [&](int left, int top, int rw, int rh, const FBInkConfig& rcfg) {
+        if (viewW_ > 0 && viewH_ > 0) {
+            if (left < 0) { rw += left; left = 0; }
+            if (top < 0) { rh += top; top = 0; }
+            if (left + rw > viewW_) rw = viewW_ - left;
+            if (top + rh > viewH_) rh = viewH_ - top;
+            if (rw <= 0 || rh <= 0) return;
+        }
+        fbink_refresh(fb_, static_cast<uint32_t>(top), static_cast<uint32_t>(left),
+                      static_cast<uint32_t>(rw), static_cast<uint32_t>(rh), &rcfg);
+    };
+
+    // Fast path for live ink on MTK Kindles (Scribe / Scribe Colorsoft): write straight to
+    // mmap(/dev/fb0) and trigger a non-colliding WFM_DU refresh with ZERO X11 round-trip
+    // (eliminates Xorg double-updates & LUT queue stalls during fast continuous writing!).
     if (mode == RefreshMode::Ink && stylusSupported_ && stylusStrokeWanted_) {
         if (!stylusModeActive_) beginStylusMode();
-    } else if (stylusModeActive_) {
+        if (stylusModeActive_ && canDirectFb(rect)) {
+            blitDirectFb(gfx, rect);
+            stylusXDirty_.unite(rect);
+            FBInkConfig rcfg{};
+            rcfg.is_quiet = true;
+            rcfg.wfm_mode = WFM_DU;
+            safeRefresh(rect.x + originX_, rect.y + originY_, rect.w, rect.h, rcfg);
+            lastPresentMs_ = dispSteadyMs() - t0;
+            return;
+        }
+    } else if (stylusModeActive_ || !stylusXDirty_.empty()) {
         endStylusMode();
     }
+
+    const bool colored = hasColorPanel_ && gfx.regionHasColor(rect);
 
     // Never stall fast live Ink or FastUi on fbink_wait_for_complete (eliminates first-stroke delay!).
     // Only wait before a new full/quality color update if another color update ran < 450 ms ago.
@@ -323,7 +479,10 @@ void KindleDisplay::present(const CanvasGfx& gfx, Rect rect, RefreshMode mode) {
     }
     XSync(dpy_, False);
 
-    if (!fbOk_) return;
+    if (!fbOk_) {
+        lastPresentMs_ = dispSteadyMs() - t0;
+        return;
+    }
 
     if (colored && !x32_ && mode != RefreshMode::Ink) {
         packedRgb_.resize(static_cast<size_t>(rect.w) * rect.h * 3);
@@ -364,10 +523,11 @@ void KindleDisplay::present(const CanvasGfx& gfx, Rect rect, RefreshMode mode) {
             rcfg.is_flashing = true;
             break;
     }
-    fbink_refresh(fb_, rect.y + originY_, rect.x + originX_, rect.w, rect.h, &rcfg);
+    safeRefresh(rect.x + originX_, rect.y + originY_, rect.w, rect.h, rcfg);
     if (colored && (mode == RefreshMode::Quality || mode == RefreshMode::Full)) {
         lastColorRefreshMs_ = dispSteadyMs();
     }
+    lastPresentMs_ = dispSteadyMs() - t0;
 }
 
 std::vector<TouchEvent> KindleDisplay::pollX11(bool& exposed, bool& resized, bool& closed) {
@@ -390,7 +550,16 @@ std::vector<TouchEvent> KindleDisplay::pollX11(bool& exposed, bool& resized, boo
                     cfg.is_quiet = true;
                     const int rc = fbink_reinit(fb_, &cfg);
                     (void)rc;
+                    FBInkState st{};
+                    fbink_get_state(&cfg, &st);
+                    fbInverted_ = st.inverted_grayscale;
+                    horiOrigin_ = st.view_hori_origin;
+                    vertOrigin_ = st.view_vert_origin;
+                    vertOffset_ = st.view_vert_offset;
+                    viewW_ = static_cast<int>(st.view_width);
+                    viewH_ = static_cast<int>(st.view_height);
                 }
+                if (stylusSupported_) initDirectFb();
                 initBacking();
                 resized = true;
             } else {

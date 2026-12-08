@@ -111,9 +111,7 @@ export async function exportDeckPdf(store) {
   const theme = getTheme(view.theme);
   const dw = store.device.width || 1860;
   const dh = store.device.height || 2480;
-  const landscape = (view.rotation % 2 === 1) ? (dh > dw) : (dw > dh);
-  const pageW = landscape ? 1400 : 1050;
-  const pageH = landscape ? 1050 : 1400;
+  const defaultAspect = dw / dh;
 
   const win = window.open("", "_blank");
   if (!win) {
@@ -123,6 +121,12 @@ export async function exportDeckPdf(store) {
 
   const pageImgs = [];
   for (const page of store.pages) {
+    const rawAspect = (typeof page.aspect === "number" && page.aspect >= 0.35 && page.aspect <= 3.0)
+      ? page.aspect
+      : defaultAspect;
+    const aspect = (view.rotation % 2 === 1) ? (1 / rawAspect) : rawAspect;
+    const pageW = aspect >= 1.0 ? 1400 : Math.round(1400 * aspect);
+    const pageH = aspect >= 1.0 ? Math.round(1400 / aspect) : 1400;
     const c = document.createElement("canvas");
     c.width = pageW;
     c.height = pageH;

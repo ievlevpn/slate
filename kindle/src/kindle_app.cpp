@@ -39,6 +39,13 @@ void onAppSignal(int) {
     gAppStop.store(true);
 }
 
+void onFatalAppSignal(int sig) {
+    KindleDisplay::emergencyOff();
+    WetInk::emergencyOff();
+    ::signal(sig, SIG_DFL);
+    ::raise(sig);
+}
+
 int64_t steadyMs() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
@@ -204,6 +211,7 @@ struct LocalPage {
     std::vector<LocalStroke> strokes;
     std::vector<UndoEntry> undoStack;
     std::vector<UndoEntry> redoStack;
+    float aspect = 0.0f;  // 0 = follow live device canvas; >0 = locked width/height
 };
 
 struct OverviewStroke {
@@ -284,7 +292,31 @@ enum class BtnAction {
     MenuToggleSnap,
     MenuFullRefresh,
     MenuDeletePage,
+    MenuBarTop,
+    MenuBarBottom,
+    MenuBarLeft,
+    MenuBarRight,
 };
+
+enum class ToolbarEdge : uint8_t { Top = 0, Bottom = 1, Left = 2, Right = 3 };
+
+const char* edgeName(ToolbarEdge e) {
+    switch (e) {
+        case ToolbarEdge::Top: return "top";
+        case ToolbarEdge::Bottom: return "bottom";
+        case ToolbarEdge::Left: return "left";
+        case ToolbarEdge::Right: return "right";
+    }
+    return "top";
+}
+
+ToolbarEdge parseEdge(const char* s) {
+    if (!s) return ToolbarEdge::Top;
+    if (std::strcmp(s, "bottom") == 0) return ToolbarEdge::Bottom;
+    if (std::strcmp(s, "left") == 0) return ToolbarEdge::Left;
+    if (std::strcmp(s, "right") == 0) return ToolbarEdge::Right;
+    return ToolbarEdge::Top;
+}
 
 struct ToolbarBtn {
     Rect rect;
@@ -361,25 +393,31 @@ public:
         decoder_.setMapping(map_);
 
         // Optional capacitive multi-touch evdev for 2-finger swipe & tap gestures (0% idle CPU)
+        landscape_ = (disp_.width() > disp_.height());
+        loadPrefs();
+        toolbarEdge_ = landscape_ ? landscapeEdge_ : portraitEdge_;
+
         std::string touchName;
         int touchFd = openMultiTouchDev(touchMap_, map_.panelW, map_.panelH, touchName);
         if (touchFd >= 0) {
             touchMap_.quarterTurns = map_.quarterTurns;
             touchGestures_.setMapping(touchMap_);
-            touchGestures_.setIgnoreBand(0, kToolbarH);
+            const Rect tr = toolbarRect();
+            touchGestures_.setIgnoreRect(tr.x, tr.y, tr.w, tr.h);
         }
 
-        std::fprintf(stderr, "[slate] native app: pen=%s (%s) touch=%s win=%dx%d turns=%d color=%d\n",
+        std::fprintf(stderr, "[slate] native app: pen=%s (%s) touch=%s win=%dx%d turns=%d color=%d bar=%s\n",
                      devPath.c_str(), devName.c_str(),
                      touchFd >= 0 ? touchName.c_str() : "none",
                      disp_.width(), disp_.height(),
-                     map_.quarterTurns, disp_.hasColorPanel() ? 1 : 0);
+                     map_.quarterTurns, disp_.hasColorPanel() ? 1 : 0, edgeName(toolbarEdge_));
 
         // Try hardware WetInk (1st-gen B&W Scribe; Colorsoft & newer Scribes use MIT-SHM DU ink)
         WetInk::forceOff();
         if (opts_.allowWetInk) {
             wet_ = WetInk::open();
-            if (wet_ && !wet_->connect(disp_.window(), 0, kToolbarH, disp_.width(), disp_.height() - kToolbarH)) {
+            const Rect cr = canvasRect();
+            if (wet_ && !wet_->connect(disp_.window(), cr.x, cr.y, cr.w, cr.h)) {
                 wet_.reset();
             }
         }
@@ -395,7 +433,6 @@ public:
         int pwrFd = openPowerKey();
 
         // Prime initial telemetry & orientation state
-        landscape_ = (disp_.width() > disp_.height());
         const auto initTel = readDeviceTelemetry();
         batteryPct_ = initTel.batteryPct;
         charging_ = initTel.charging;
@@ -407,6 +444,9 @@ public:
         ::signal(SIGINT, onAppSignal);
         ::signal(SIGTERM, onAppSignal);
         ::signal(SIGHUP, onAppSignal);
+        ::signal(SIGSEGV, onFatalAppSignal);
+        ::signal(SIGABRT, onFatalAppSignal);
+        ::signal(SIGBUS, onFatalAppSignal);
         ::signal(SIGPIPE, SIG_IGN);
 
         int64_t lastActivityMs = steadyMs();
@@ -414,6 +454,7 @@ public:
         int64_t lastWakeMs = lastActivityMs;
         int64_t lastTelMs = 0;
         int64_t lastInkFlushMs = lastActivityMs;
+        int64_t inkFlushIntervalMs = 24;
         bool lastConnected = false;
 
         pollfd pfds[5] = {};
@@ -439,7 +480,7 @@ public:
             // Deep event-driven sleep (1500 ms) when idle -> 0.0% CPU!
             int pollMs = 1500;
             if (!pendingInkDirty_.empty() || !pendingHiDirty_.empty()) {
-                const int64_t rem = 18 - (preNow - lastInkFlushMs);
+                const int64_t rem = inkFlushIntervalMs - (preNow - lastInkFlushMs);
                 pollMs = rem > 1 ? static_cast<int>(rem) : 1;
             } else if (pendingEraseRedraw_) {
                 const int64_t rem = 55 - (preNow - lastEraseRedrawMs_);
@@ -537,6 +578,7 @@ public:
             if (resized) {
                 gfx_.resize(disp_.width(), disp_.height());
                 landscape_ = (disp_.width() > disp_.height());
+                toolbarEdge_ = landscape_ ? landscapeEdge_ : portraitEdge_;
                 if (opts_.rawPen) {
                     map_.quarterTurns = readFbQuarterTurns();
                     decoder_.setMapping(map_);
@@ -553,11 +595,7 @@ public:
                     overviewConfirmDeletePage_ = -1;
                     requestOverviewWindow();
                 }
-                if (wet_) wet_->setCanvas(0, kToolbarH, disp_.width(), disp_.height() - kToolbarH);
-                client_->updateHello(makeHello());
-                client_->enqueue(wire::encodeSetCanvas(
-                    static_cast<uint16_t>(disp_.width()),
-                    static_cast<uint16_t>(std::max(1, disp_.height() - kToolbarH))));
+                syncToolbarGeometry();
                 redrawAll(RefreshMode::Quality);
             } else if (exposed) {
                 redrawAll(RefreshMode::Quality);
@@ -569,10 +607,10 @@ public:
 
             for (const auto& t : touches) {
                 // Ignore X11 ButtonPress synthesized from stylus taps (already handled via raw Wacom evdev!).
-                // In the top toolbar band, only block right after an actual pen touch (hover over the
+                // In the toolbar band, only block right after an actual pen touch (hover over the
                 // canvas never synthesizes an X11 ButtonPress), so finger taps on X work on the first try.
                 if (t.type == TouchEvent::Type::Down && !penTouching_) {
-                    const bool inToolbar = (t.y < kToolbarH);
+                    const bool inToolbar = toolbarRect().contains(t.x, t.y);
                     const bool allowTouch = inToolbar
                                                 ? (now - lastPenTouchMs_ >= 250)
                                                 : (!penInRange_ && (now - lastPenEventMs_ >= 400));
@@ -658,16 +696,22 @@ public:
                 redrawCanvas(RefreshMode::FastUi);
             }
 
-            // Flush live ink (WFM_A2) or live highlighter (WFM_GL16 - zero 1-bit box trails!)
-            if (now - lastInkFlushMs >= 18) {
+            // Flush live ink (direct fb0 WFM_DU on MTK) or live highlighter (WFM_GL16).
+            // Adaptive pacing prevents saturating MTK hwtcon LUT slots during nonstop fast writing.
+            if (now - lastInkFlushMs >= inkFlushIntervalMs) {
                 if (!pendingInkDirty_.empty()) {
                     disp_.present(gfx_, pendingInkDirty_, RefreshMode::Ink);
                     pendingInkDirty_ = {};
-                    lastInkFlushMs = now;
+                    lastInkFlushMs = steadyMs();
+                    if (disp_.lastPresentMs() > 12) {
+                        inkFlushIntervalMs = std::min<int64_t>(44, inkFlushIntervalMs + 6);
+                    } else if (disp_.lastPresentMs() <= 8 && inkFlushIntervalMs > 24) {
+                        inkFlushIntervalMs = std::max<int64_t>(24, inkFlushIntervalMs - 4);
+                    }
                 } else if (!pendingHiDirty_.empty()) {
                     disp_.present(gfx_, pendingHiDirty_, RefreshMode::Highlight);
                     pendingHiDirty_ = {};
-                    lastInkFlushMs = now;
+                    lastInkFlushMs = steadyMs();
                 }
             }
 
@@ -696,10 +740,114 @@ public:
 private:
     LocalPage& page() { return pages_[pageIndex_]; }
 
+    bool toolbarIsVertical() const {
+        return toolbarEdge_ == ToolbarEdge::Left || toolbarEdge_ == ToolbarEdge::Right;
+    }
+
+    Rect toolbarRect() const {
+        const int W = disp_.width();
+        const int H = disp_.height();
+        switch (toolbarEdge_) {
+            case ToolbarEdge::Top:    return {0, 0, W, kToolbarH};
+            case ToolbarEdge::Bottom: return {0, std::max(0, H - kToolbarH), W, kToolbarH};
+            case ToolbarEdge::Left:   return {0, 0, kToolbarH, H};
+            case ToolbarEdge::Right:  return {std::max(0, W - kToolbarH), 0, kToolbarH, H};
+        }
+        return {0, 0, W, kToolbarH};
+    }
+
+    Rect canvasRect() const {
+        const int W = disp_.width();
+        const int H = disp_.height();
+        switch (toolbarEdge_) {
+            case ToolbarEdge::Top:    return {0, kToolbarH, W, std::max(1, H - kToolbarH)};
+            case ToolbarEdge::Bottom: return {0, 0, W, std::max(1, H - kToolbarH)};
+            case ToolbarEdge::Left:   return {kToolbarH, 0, std::max(1, W - kToolbarH), H};
+            case ToolbarEdge::Right:  return {0, 0, std::max(1, W - kToolbarH), H};
+        }
+        return {0, kToolbarH, W, std::max(1, H - kToolbarH)};
+    }
+
+    Rect paperRect() const {
+        const Rect cr = canvasRect();
+        const float a = pages_.empty() ? 0.0f : pages_[pageIndex_].aspect;
+        if (a <= 0.1f) return cr;
+        const float ca = static_cast<float>(std::max(1, cr.w)) / static_cast<float>(std::max(1, cr.h));
+        if (std::fabs(a / ca - 1.0f) <= 0.15f) return cr;
+        int pw = cr.w;
+        int ph = cr.h;
+        if (ca > a) {
+            ph = cr.h;
+            pw = std::clamp(static_cast<int>(ph * a + 0.5f), 120, cr.w);
+        } else {
+            pw = cr.w;
+            ph = std::clamp(static_cast<int>(pw / a + 0.5f), 120, cr.h);
+        }
+        return {cr.x + (cr.w - pw) / 2, cr.y + (cr.h - ph) / 2, pw, ph};
+    }
+
+    void syncPaperGeometry() {
+        if (wet_) {
+            const Rect pr = paperRect();
+            wet_->setCanvas(pr.x, pr.y, pr.w, pr.h);
+        }
+    }
+
+    void syncToolbarGeometry() {
+        const Rect tr = toolbarRect();
+        const Rect cr = canvasRect();
+        touchGestures_.setIgnoreRect(tr.x, tr.y, tr.w, tr.h);
+        syncPaperGeometry();
+        if (client_) {
+            client_->updateHello(makeHello());
+            client_->enqueue(wire::encodeSetCanvas(
+                static_cast<uint16_t>(std::max(1, cr.w)),
+                static_cast<uint16_t>(std::max(1, cr.h))));
+        }
+    }
+
+    void loadPrefs() {
+        FILE* f = std::fopen("/mnt/us/slate/prefs.txt", "r");
+        if (!f) return;
+        char line[128];
+        while (std::fgets(line, sizeof(line), f)) {
+            char* nl = std::strpbrk(line, "\r\n");
+            if (nl) *nl = '\0';
+            if (std::strncmp(line, "portrait_edge=", 14) == 0) {
+                portraitEdge_ = parseEdge(line + 14);
+            } else if (std::strncmp(line, "landscape_edge=", 15) == 0) {
+                landscapeEdge_ = parseEdge(line + 15);
+            } else if (std::strncmp(line, "left_handed=", 12) == 0) {
+                leftHanded_ = (std::atoi(line + 12) != 0);
+            }
+        }
+        std::fclose(f);
+    }
+
+    void savePrefs() const {
+        FILE* f = std::fopen("/mnt/us/slate/prefs.txt", "w");
+        if (!f) return;
+        std::fprintf(f, "portrait_edge=%s\nlandscape_edge=%s\nleft_handed=%d\n",
+                     edgeName(portraitEdge_), edgeName(landscapeEdge_), leftHanded_ ? 1 : 0);
+        std::fclose(f);
+    }
+
+    void setToolbarEdge(ToolbarEdge edge) {
+        if (edge == toolbarEdge_) return;
+        toolbarEdge_ = edge;
+        if (landscape_) landscapeEdge_ = edge;
+        else portraitEdge_ = edge;
+        savePrefs();
+        layoutToolbar();
+        if (!selectedIdx_.empty()) recomputeSelectionRect();
+        syncToolbarGeometry();
+    }
+
     std::vector<uint8_t> makeHello() const {
-        const uint16_t cw = static_cast<uint16_t>(std::max(1, disp_.width()));
-        const uint16_t ch = static_cast<uint16_t>(std::max(1, disp_.height() - kToolbarH));
-        return wire::encodeHello(cw, ch, static_cast<uint16_t>(std::max(0, map_.maxPressure)),
+        const Rect cr = canvasRect();
+        return wire::encodeHello(static_cast<uint16_t>(std::max(1, cr.w)),
+                                 static_cast<uint16_t>(std::max(1, cr.h)),
+                                 static_cast<uint16_t>(std::max(0, map_.maxPressure)),
                                  false, opts_.deviceLabel, disp_.hasColorPanel());
     }
 
@@ -737,7 +885,8 @@ private:
     }
 
     float strokeRadiusPx(uint8_t tool, float width, float pressure) const {
-        const float minDim = static_cast<float>(std::min(disp_.width(), disp_.height() - kToolbarH));
+        const Rect pr = paperRect();
+        const float minDim = static_cast<float>(std::min(pr.w, pr.h));
         const float scale = minDim / 900.0f;
         const float base = width * scale;
         const float p = std::clamp(pressure, 0.1f, 1.0f);
@@ -748,11 +897,12 @@ private:
     }
 
     int canvasX(float nx) const {
-        return static_cast<int>(std::clamp(nx, 0.0f, 1.0f) * (disp_.width() - 1) + 0.5f);
+        const Rect pr = paperRect();
+        return pr.x + static_cast<int>(std::clamp(nx, 0.0f, 1.0f) * std::max(0, pr.w - 1) + 0.5f);
     }
     int canvasY(float ny) const {
-        const int ch = std::max(1, disp_.height() - kToolbarH);
-        return kToolbarH + static_cast<int>(std::clamp(ny, 0.0f, 1.0f) * (ch - 1) + 0.5f);
+        const Rect pr = paperRect();
+        return pr.y + static_cast<int>(std::clamp(ny, 0.0f, 1.0f) * std::max(0, pr.h - 1) + 0.5f);
     }
 
     Rect drawLocalSegment(uint8_t tool, uint8_t color, float width,
@@ -858,30 +1008,42 @@ private:
     }
 
     void drawTemplateOnCanvas() {
-        const int W = disp_.width();
-        const int H = disp_.height();
-        // Pure white (255,255,255) prevents WFM_A2 ink boxes!
-        gfx_.fillRect({0, kToolbarH, W, H - kToolbarH}, {255, 255, 255});
+        const Rect cr = canvasRect();
+        const Rect pr = paperRect();
+        const bool boxed = (pr.x != cr.x || pr.y != cr.y || pr.w != cr.w || pr.h != cr.h);
+        if (boxed) {
+            // Subtle desk matte around an aspect-fitted sheet (e.g., portrait page viewed in landscape)
+            gfx_.fillRect(cr, {232, 234, 238});
+            const int bx0 = std::max(cr.x, pr.x - 2);
+            const int by0 = std::max(cr.y, pr.y - 2);
+            const int bx1 = std::min(cr.x + cr.w, pr.x + pr.w + 2);
+            const int by1 = std::min(cr.y + cr.h, pr.y + pr.h + 2);
+            gfx_.fillRect({bx0, by0, std::max(1, bx1 - bx0), std::max(1, by1 - by0)}, {164, 168, 176});
+        }
+        // Pure white (255,255,255) prevents WFM_A2/DU ink boxes!
+        gfx_.fillRect(pr, {255, 255, 255});
 
         // If a PDF/image slide backdrop is active for this page, draw it cleanly underneath strokes!
         if (!backdropRgb_.empty() && backdropW_ > 0 && backdropH_ > 0) {
-            gfx_.blitRgbFit({0, kToolbarH, W, H - kToolbarH}, backdropRgb_.data(), backdropW_, backdropH_);
+            gfx_.blitRgbFit(pr, backdropRgb_.data(), backdropW_, backdropH_);
             return;
         }
 
         if (templateId_ == 0) return;
 
         const RGB gridCol{205, 206, 210};
-        const int step = std::max(48, std::min(W, H - kToolbarH) / 22);
+        const int step = std::max(48, std::min(pr.w, pr.h) / 22);
+        const int xEnd = pr.x + pr.w;
+        const int yEnd = pr.y + pr.h;
         if (templateId_ == 1) {
-            for (int y = kToolbarH + step; y < H; y += step) gfx_.fillRect({0, y, W, 1}, gridCol);
+            for (int y = pr.y + step; y < yEnd; y += step) gfx_.fillRect({pr.x, y, pr.w, 1}, gridCol);
         } else if (templateId_ == 2) {
-            for (int y = kToolbarH + step; y < H; y += step) {
-                for (int x = step; x < W; x += step) gfx_.fillCircle(x, y, 2, {180, 182, 188});
+            for (int y = pr.y + step; y < yEnd; y += step) {
+                for (int x = pr.x + step; x < xEnd; x += step) gfx_.fillCircle(x, y, 2, {180, 182, 188});
             }
         } else if (templateId_ == 3) {
-            for (int x = step; x < W; x += step) gfx_.fillRect({x, kToolbarH, 1, H - kToolbarH}, gridCol);
-            for (int y = kToolbarH + step; y < H; y += step) gfx_.fillRect({0, y, W, 1}, gridCol);
+            for (int x = pr.x + step; x < xEnd; x += step) gfx_.fillRect({x, pr.y, 1, pr.h}, gridCol);
+            for (int y = pr.y + step; y < yEnd; y += step) gfx_.fillRect({pr.x, y, pr.w, 1}, gridCol);
         }
     }
 
@@ -889,118 +1051,169 @@ private:
         buttons_.clear();
         menuButtons_.clear();
         const int W = disp_.width();
-        const int bh = 74;
-        const int by = (kToolbarH - bh) / 2;
+        const int H = disp_.height();
+        const Rect tr = toolbarRect();
+        const bool vert = toolbarIsVertical();
+        const int barLen = vert ? H : W;
+        const int cross = 74;
+        const int crossOff = (kToolbarH - cross) / 2;
 
         // Compact floating pill when toolbar is hidden
-        const int pillW = 360;
-        const int pillX = leftHanded_ ? 18 : (W - pillW - 18);
-        collapsedPillRect_ = {pillX, by, pillW, bh};
+        if (!vert) {
+            const int pillW = 360;
+            const int pillX = leftHanded_ ? 18 : (W - pillW - 18);
+            collapsedPillRect_ = {pillX, tr.y + crossOff, pillW, cross};
+        } else {
+            const int pillH = 210;
+            const int pillY = leftHanded_ ? (H - pillH - 18) : 18;
+            collapsedPillRect_ = {tr.x + (kToolbarH - 78) / 2, pillY, 78, pillH};
+        }
 
         // Clean icon-only buttons fit comfortably on 1860px (B&W), 1986px (Colorsoft), and Landscape
-        const bool wide = (W >= 2200);
+        const bool wide = (barLen >= 2200);
         const int gap = wide ? 9 : 6;
-        const int iconW = wide ? 72 : 58;
-        const int swW = wide ? 56 : 46;
-        const int pgW = wide ? 96 : 78;
+        const int iconSz = wide ? 72 : 58;
+        const int swSz = wide ? 56 : 46;
+        const int pgSz = wide ? 96 : 78;
 
         std::vector<std::pair<int, BtnAction>> leftGroup = {
-            {iconW, BtnAction::ToolPen},
-            {iconW, BtnAction::ToolMarker},
-            {iconW, BtnAction::ToolPencil},
-            {iconW, BtnAction::ToolHighlighter},
-            {iconW, BtnAction::ToolEraser},
-            {iconW, BtnAction::ToolLasso},
-            {iconW, BtnAction::ToolLaser},
-            {10, BtnAction::CloseApp},  // spacer sentinel (action ignored when w == 10)
-            {swW, BtnAction::Color0},
-            {swW, BtnAction::Color1},
-            {swW, BtnAction::Color2},
-            {swW, BtnAction::Color3},
-            {swW, BtnAction::Color4},
+            {iconSz, BtnAction::ToolPen},
+            {iconSz, BtnAction::ToolMarker},
+            {iconSz, BtnAction::ToolPencil},
+            {iconSz, BtnAction::ToolHighlighter},
+            {iconSz, BtnAction::ToolEraser},
+            {iconSz, BtnAction::ToolLasso},
+            {iconSz, BtnAction::ToolLaser},
+            {10, BtnAction::CloseApp},  // spacer sentinel (action ignored when sz == 10)
+            {swSz, BtnAction::Color0},
+            {swSz, BtnAction::Color1},
+            {swSz, BtnAction::Color2},
+            {swSz, BtnAction::Color3},
+            {swSz, BtnAction::Color4},
             {10, BtnAction::CloseApp},  // spacer sentinel
-            {iconW, BtnAction::CycleWidth},
-            {iconW, BtnAction::CycleTemplate},
+            {iconSz, BtnAction::CycleWidth},
+            {iconSz, BtnAction::CycleTemplate},
         };
 
-        // Right group laid out from outer edge inward (or reversed for Left-Handed mode)
+        auto makeBtnRect = [&](int along, int len) -> Rect {
+            if (!vert) return {along, tr.y + crossOff, len, cross};
+            return {tr.x + crossOff, along, cross, len};
+        };
+
         // Normal:   [dot] [Tools..Colors..W..T]   ...   [Undo Redo Clear] [< 1/N > +] [More] [Close]
         // LeftHand: [Close] [More] [< 1/N > +] [Undo Redo Clear]   ...   [Tools..Colors..W..T] [dot]
         if (!leftHanded_) {
-            statusDotX_ = 22;
-            int x = 44;
+            statusDotPos_ = vert ? Point{tr.x + kToolbarH / 2, 22} : Point{22, tr.y + kToolbarH / 2};
+            int p = 44;
             for (const auto& item : leftGroup) {
                 if (item.first == 10) {
-                    x += 8;
+                    p += 8;
                     continue;
                 }
-                buttons_.push_back({{x, by, item.first, bh}, item.second, ""});
-                x += item.first + gap;
+                buttons_.push_back({makeBtnRect(p, item.first), item.second, ""});
+                p += item.first + gap;
             }
-            int rx = W - 14;
-            auto addRight = [&](int w, BtnAction act) {
-                rx -= w;
-                buttons_.push_back({{rx, by, w, bh}, act, ""});
-                rx -= gap;
+            int rp = barLen - 14;
+            auto addFar = [&](int sz, BtnAction act) {
+                rp -= sz;
+                buttons_.push_back({makeBtnRect(rp, sz), act, ""});
+                rp -= gap;
             };
-            addRight(iconW, BtnAction::CloseApp);
-            addRight(iconW, BtnAction::MoreMenu);
+            addFar(iconSz, BtnAction::CloseApp);
+            addFar(iconSz, BtnAction::MoreMenu);
             moreBtnRect_ = buttons_.back().rect;
-            rx -= 6;
-            addRight(iconW, BtnAction::PageNew);
-            addRight(iconW, BtnAction::PageNext);
-            addRight(pgW, BtnAction::PageOverview);
+            rp -= 6;
+            addFar(iconSz, BtnAction::PageNew);
+            addFar(iconSz, BtnAction::PageNext);
+            addFar(pgSz, BtnAction::PageOverview);
             pageCounterRect_ = buttons_.back().rect;
-            addRight(iconW, BtnAction::PagePrev);
-            rx -= 6;
-            addRight(iconW, BtnAction::Clear);
-            addRight(iconW, BtnAction::Redo);
-            addRight(iconW, BtnAction::Undo);
+            addFar(iconSz, BtnAction::PagePrev);
+            rp -= 6;
+            addFar(iconSz, BtnAction::Clear);
+            addFar(iconSz, BtnAction::Redo);
+            addFar(iconSz, BtnAction::Undo);
         } else {
-            // Left-Handed mirrored layout: tools on the right, controls on the left
-            statusDotX_ = W - 22;
-            int x = 14;
-            auto addLeft = [&](int w, BtnAction act) {
-                buttons_.push_back({{x, by, w, bh}, act, ""});
-                x += w + gap;
+            statusDotPos_ = vert ? Point{tr.x + kToolbarH / 2, H - 22} : Point{W - 22, tr.y + kToolbarH / 2};
+            int p = 14;
+            auto addNear = [&](int sz, BtnAction act) {
+                buttons_.push_back({makeBtnRect(p, sz), act, ""});
+                p += sz + gap;
             };
-            addLeft(iconW, BtnAction::CloseApp);
-            addLeft(iconW, BtnAction::MoreMenu);
+            addNear(iconSz, BtnAction::CloseApp);
+            addNear(iconSz, BtnAction::MoreMenu);
             moreBtnRect_ = buttons_.back().rect;
-            x += 6;
-            addLeft(iconW, BtnAction::PagePrev);
-            addLeft(pgW, BtnAction::PageOverview);
+            p += 6;
+            addNear(iconSz, BtnAction::PagePrev);
+            addNear(pgSz, BtnAction::PageOverview);
             pageCounterRect_ = buttons_.back().rect;
-            addLeft(iconW, BtnAction::PageNext);
-            addLeft(iconW, BtnAction::PageNew);
-            x += 6;
-            addLeft(iconW, BtnAction::Undo);
-            addLeft(iconW, BtnAction::Redo);
-            addLeft(iconW, BtnAction::Clear);
+            addNear(iconSz, BtnAction::PageNext);
+            addNear(iconSz, BtnAction::PageNew);
+            p += 6;
+            addNear(iconSz, BtnAction::Undo);
+            addNear(iconSz, BtnAction::Redo);
+            addNear(iconSz, BtnAction::Clear);
 
-            int rx = W - 44;
+            int rp = barLen - 44;
             for (auto it = leftGroup.rbegin(); it != leftGroup.rend(); ++it) {
                 if (it->first == 10) {
-                    rx -= 8;
+                    rp -= 8;
                     continue;
                 }
-                rx -= it->first;
-                buttons_.push_back({{rx, by, it->first, bh}, it->second, ""});
-                rx -= gap;
+                rp -= it->first;
+                buttons_.push_back({makeBtnRect(rp, it->first), it->second, ""});
+                rp -= gap;
             }
         }
 
-        // Layout the `...` More popover menu right underneath `moreBtnRect_`
-        const int mw = 356;
-        const int rowH = 68;
+        // Layout the `...` More popover menu adjacent to `moreBtnRect_` on the canvas side
+        const int mw = 376;
+        const int rowH = 66;
         const int pad = 14;
-        const int headH = 44;
-        const int mx = std::clamp(moreBtnRect_.x + moreBtnRect_.w - mw, 16, W - mw - 16);
-        const int my = kToolbarH + 10;
-        const int mh = pad + headH + 6 * (rowH + 10) + pad - 10;
+        const int headH = 42;
+        const int mh = pad + headH + 7 * (rowH + 10) + pad - 10;
+        int mx = 16;
+        int my = 16;
+        switch (toolbarEdge_) {
+            case ToolbarEdge::Top:
+                mx = std::clamp(moreBtnRect_.x + moreBtnRect_.w - mw, 16, W - mw - 16);
+                my = tr.y + tr.h + 10;
+                break;
+            case ToolbarEdge::Bottom:
+                mx = std::clamp(moreBtnRect_.x + moreBtnRect_.w - mw, 16, W - mw - 16);
+                my = std::max(16, tr.y - mh - 10);
+                break;
+            case ToolbarEdge::Left:
+                mx = tr.x + tr.w + 10;
+                my = std::clamp(moreBtnRect_.y + moreBtnRect_.h - mh, 16, H - mh - 16);
+                break;
+            case ToolbarEdge::Right:
+                mx = std::max(16, tr.x - mw - 10);
+                my = std::clamp(moreBtnRect_.y + moreBtnRect_.h - mh, 16, H - mh - 16);
+                break;
+        }
         moreMenuRect_ = {mx, my, mw, mh};
 
         int iy = my + pad + headH;
+        // 1-tap 4-way toolbar edge selector: [TOP] [BOT] [LEFT] [RIGHT]
+        {
+            const int innerW = mw - 2 * pad;
+            const int segGap = 6;
+            const int segW = (innerW - 3 * segGap) / 4;
+            int sx = mx + pad;
+            const std::pair<BtnAction, const char*> edges[4] = {
+                {BtnAction::MenuBarTop, "TOP"},
+                {BtnAction::MenuBarBottom, "BOT"},
+                {BtnAction::MenuBarLeft, "LEFT"},
+                {BtnAction::MenuBarRight, "RIGHT"},
+            };
+            for (int i = 0; i < 4; ++i) {
+                const int w = (i == 3) ? (mx + mw - pad - sx) : segW;
+                menuButtons_.push_back({{sx, iy, w, rowH}, edges[i].first, edges[i].second});
+                sx += w + segGap;
+            }
+            iy += rowH + 10;
+        }
+
         auto addMenu = [&](BtnAction act, const char* lbl) {
             menuButtons_.push_back({{mx + pad, iy, mw - 2 * pad, rowH}, act, lbl});
             iy += rowH + 10;
@@ -1034,11 +1247,20 @@ private:
         gfx_.drawText(moreMenuRect_.x + (moreMenuRect_.w - tw) / 2,
                       moreMenuRect_.y + 18, hdr, 2, {70, 70, 76});
 
+        const RGB darkFill = disp_.hasColorPanel() ? RGB{24, 24, 28} : RGB{0, 0, 0};
         for (const auto& mb : menuButtons_) {
             bool active = false;
             bool danger = false;
             std::string label = mb.label;
-            if (mb.action == BtnAction::MenuRotate) {
+            if (mb.action == BtnAction::MenuBarTop) {
+                active = (toolbarEdge_ == ToolbarEdge::Top);
+            } else if (mb.action == BtnAction::MenuBarBottom) {
+                active = (toolbarEdge_ == ToolbarEdge::Bottom);
+            } else if (mb.action == BtnAction::MenuBarLeft) {
+                active = (toolbarEdge_ == ToolbarEdge::Left);
+            } else if (mb.action == BtnAction::MenuBarRight) {
+                active = (toolbarEdge_ == ToolbarEdge::Right);
+            } else if (mb.action == BtnAction::MenuRotate) {
                 active = landscape_;
                 label = landscape_ ? "PORTRAIT" : "LANDSCAPE";
             } else if (mb.action == BtnAction::MenuLeftHand) {
@@ -1052,9 +1274,9 @@ private:
                 active = menuConfirmDelete_;
                 label = menuConfirmDelete_ ? "CONFIRM DELETE?" : "DELETE PAGE";
             }
-            RGB bg = active ? RGB{24, 24, 28} : RGB{242, 242, 245};
-            RGB fg = active ? RGB{255, 255, 255} : RGB{22, 22, 26};
-            RGB border = RGB{160, 160, 166};
+            RGB bg = active ? darkFill : RGB{242, 242, 245};
+            RGB fg = active ? RGB{255, 255, 255} : darkFill;
+            RGB border = active ? darkFill : RGB{160, 160, 166};
             if (danger && disp_.hasColorPanel()) {
                 if (active) {
                     bg = {196, 32, 52};
@@ -1075,47 +1297,84 @@ private:
     }
 
     void drawToolbar() {
-        const int W = disp_.width();
+        const Rect tr = toolbarRect();
+        const bool vert = toolbarIsVertical();
         if (toolbarHidden_) {
-            // Distraction-free white top band + sleek floating corner pill (Clock + Battery + Page + Expand)
-            gfx_.fillRect({0, 0, W, kToolbarH}, {255, 255, 255});
+            // Distraction-free white edge band + sleek floating corner pill
+            gfx_.fillRect(tr, {255, 255, 255});
             gfx_.fillRoundRect(collapsedPillRect_, 20, {244, 244, 246});
             gfx_.strokeRoundRect(collapsedPillRect_, 20, {160, 160, 166}, 2);
 
-            const int cy = collapsedPillRect_.y + collapsedPillRect_.h / 2;
-            const int dotX = collapsedPillRect_.x + 26;
-            if (client_ && client_->connected()) {
-                const RGB dotCol = disp_.hasColorPanel() ? RGB{24, 150, 72} : RGB{20, 20, 20};
-                gfx_.fillCircle(dotX, cy, 8, dotCol);
-            } else {
-                gfx_.strokeCircle(dotX, cy, 8, {130, 130, 134}, 2);
-            }
+            if (!vert) {
+                const int cy = collapsedPillRect_.y + collapsedPillRect_.h / 2;
+                const int dotX = collapsedPillRect_.x + 26;
+                if (client_ && client_->connected()) {
+                    const RGB dotCol = disp_.hasColorPanel() ? RGB{24, 150, 72} : RGB{0, 0, 0};
+                    gfx_.fillCircle(dotX, cy, 8, dotCol);
+                } else {
+                    gfx_.strokeCircle(dotX, cy, 8, {130, 130, 134}, 2);
+                }
 
-            char pbuf[48];
-            if (batteryPct_ >= 0) {
-                std::snprintf(pbuf, sizeof(pbuf), "%s %d%% %zu/%zu",
-                              lastClockStr_.c_str(), batteryPct_, pageIndex_ + 1, pages_.size());
-            } else {
-                std::snprintf(pbuf, sizeof(pbuf), "%s %zu/%zu",
-                              lastClockStr_.c_str(), pageIndex_ + 1, pages_.size());
-            }
-            const std::string txt = pbuf;
-            gfx_.drawText(collapsedPillRect_.x + 48, cy - 7, txt, 2, {24, 24, 28});
+                char pbuf[48];
+                if (batteryPct_ >= 0) {
+                    std::snprintf(pbuf, sizeof(pbuf), "%s %d%% %zu/%zu",
+                                  lastClockStr_.c_str(), batteryPct_, pageIndex_ + 1, pages_.size());
+                } else {
+                    std::snprintf(pbuf, sizeof(pbuf), "%s %zu/%zu",
+                                  lastClockStr_.c_str(), pageIndex_ + 1, pages_.size());
+                }
+                const std::string txt = pbuf;
+                gfx_.drawText(collapsedPillRect_.x + 48, cy - 7, txt, 2, {24, 24, 28});
 
-            Rect expR{collapsedPillRect_.x + collapsedPillRect_.w - 58, collapsedPillRect_.y + 12, 46, 50};
-            gfx_.drawIcon(expR, IconKind::Expand, {24, 24, 28}, {244, 244, 246});
+                Rect expR{collapsedPillRect_.x + collapsedPillRect_.w - 58, collapsedPillRect_.y + 12, 46, 50};
+                gfx_.drawIcon(expR, IconKind::Expand, {24, 24, 28}, {244, 244, 246});
+            } else {
+                const int cx = collapsedPillRect_.x + collapsedPillRect_.w / 2;
+                const int dotY = collapsedPillRect_.y + 24;
+                if (client_ && client_->connected()) {
+                    const RGB dotCol = disp_.hasColorPanel() ? RGB{24, 150, 72} : RGB{0, 0, 0};
+                    gfx_.fillCircle(cx, dotY, 8, dotCol);
+                } else {
+                    gfx_.strokeCircle(cx, dotY, 8, {130, 130, 134}, 2);
+                }
+
+                char pbuf[24];
+                std::snprintf(pbuf, sizeof(pbuf), "%zu/%zu", pageIndex_ + 1, pages_.size());
+                const std::string ptxt = pbuf;
+                const int pw = gfx_.measureText(ptxt, 2);
+                gfx_.drawText(cx - pw / 2, collapsedPillRect_.y + 56, ptxt, 2, {24, 24, 28});
+
+                const int cw = gfx_.measureText(lastClockStr_, 2);
+                gfx_.drawText(cx - cw / 2, collapsedPillRect_.y + 92, lastClockStr_, 2, {70, 70, 76});
+
+                Rect expR{collapsedPillRect_.x + 14, collapsedPillRect_.y + collapsedPillRect_.h - 62, 50, 48};
+                gfx_.drawIcon(expR, IconKind::Expand, {24, 24, 28}, {244, 244, 246});
+            }
             return;
         }
 
-        gfx_.fillRect({0, 0, W, kToolbarH}, {244, 244, 244});
-        gfx_.fillRect({0, kToolbarH - 2, W, 2}, {182, 182, 186});
+        gfx_.fillRect(tr, {244, 244, 244});
+        switch (toolbarEdge_) {
+            case ToolbarEdge::Top:
+                gfx_.fillRect({tr.x, tr.y + tr.h - 2, tr.w, 2}, {182, 182, 186});
+                break;
+            case ToolbarEdge::Bottom:
+                gfx_.fillRect({tr.x, tr.y, tr.w, 2}, {182, 182, 186});
+                break;
+            case ToolbarEdge::Left:
+                gfx_.fillRect({tr.x + tr.w - 2, tr.y, 2, tr.h}, {182, 182, 186});
+                break;
+            case ToolbarEdge::Right:
+                gfx_.fillRect({tr.x, tr.y, 2, tr.h}, {182, 182, 186});
+                break;
+        }
 
         // Live connection status dot
         if (client_ && client_->connected()) {
-            const RGB dotCol = disp_.hasColorPanel() ? RGB{24, 150, 72} : RGB{20, 20, 20};
-            gfx_.fillCircle(statusDotX_, kToolbarH / 2, 9, dotCol);
+            const RGB dotCol = disp_.hasColorPanel() ? RGB{24, 150, 72} : RGB{0, 0, 0};
+            gfx_.fillCircle(statusDotPos_.x, statusDotPos_.y, 9, dotCol);
         } else {
-            gfx_.strokeCircle(statusDotX_, kToolbarH / 2, 9, {130, 130, 134}, 3);
+            gfx_.strokeCircle(statusDotPos_.x, statusDotPos_.y, 9, {130, 130, 134}, 3);
         }
 
         for (const auto& b : buttons_) {
@@ -1213,7 +1472,7 @@ private:
 
     void redrawToolbar(RefreshMode mode) {
         drawToolbar();
-        disp_.present(gfx_, {0, 0, disp_.width(), kToolbarH}, mode);
+        disp_.present(gfx_, toolbarRect(), mode);
         if (moreOpen_) {
             drawMoreMenu();
             disp_.present(gfx_, moreMenuRect_, mode);
@@ -1232,7 +1491,7 @@ private:
             drawAllStrokesLayered();
         }
         if (moreOpen_) drawMoreMenu();
-        disp_.present(gfx_, {0, kToolbarH, disp_.width(), disp_.height() - kToolbarH}, mode);
+        disp_.present(gfx_, canvasRect(), mode);
     }
 
     void redrawCanvasWithActive(RefreshMode mode) {
@@ -1243,7 +1502,7 @@ private:
         drawAllStrokesLayered();
         if (!activeStroke_.pts.empty()) drawLocalStroke(activeStroke_);
         if (moreOpen_) drawMoreMenu();
-        disp_.present(gfx_, {0, kToolbarH, disp_.width(), disp_.height() - kToolbarH}, mode);
+        disp_.present(gfx_, canvasRect(), mode);
     }
 
     void redrawAll(RefreshMode mode) {
@@ -1283,7 +1542,8 @@ private:
         lassoColRect_ = {};
         lassoCopyRect_ = {};
         if (selectedIdx_.empty()) return;
-        int minX = disp_.width(), minY = disp_.height(), maxX = 0, maxY = kToolbarH;
+        const Rect cr = canvasRect();
+        int minX = cr.x + cr.w, minY = cr.y + cr.h, maxX = cr.x, maxY = cr.y;
         bool any = false;
         for (uint16_t idx : selectedIdx_) {
             if (idx >= page().strokes.size()) continue;
@@ -1299,23 +1559,21 @@ private:
         }
         if (any) {
             constexpr int pad = 18;
-            selectionRect_ = Rect{minX - pad, minY - pad, (maxX - minX) + 2 * pad, (maxY - minY) + 2 * pad}
-                                 .clipped(disp_.width(), disp_.height());
-            if (selectionRect_.y < kToolbarH) {
-                selectionRect_.h -= (kToolbarH - selectionRect_.y);
-                selectionRect_.y = kToolbarH;
-            }
-            // Place floating Lasso Action Pill above selection (or below if near top toolbar)
-            const int W = disp_.width();
-            const int H = disp_.height();
+            const int rx0 = std::max(cr.x, minX - pad);
+            const int ry0 = std::max(cr.y, minY - pad);
+            const int rx1 = std::min(cr.x + cr.w, maxX + pad);
+            const int ry1 = std::min(cr.y + cr.h, maxY + pad);
+            selectionRect_ = {rx0, ry0, std::max(1, rx1 - rx0), std::max(1, ry1 - ry0)};
+            // Place floating Lasso Action Pill above selection (or below if near top of canvas)
             constexpr int barW = 468;
             constexpr int barH = 66;
             constexpr int innerPad = 8;
             constexpr int gap = 8;
-            const int bx = std::clamp(selectionRect_.x + (selectionRect_.w - barW) / 2, 16, std::max(16, W - barW - 16));
+            const int bx = std::clamp(selectionRect_.x + (selectionRect_.w - barW) / 2,
+                                      cr.x + 16, std::max(cr.x + 16, cr.x + cr.w - barW - 16));
             int by = selectionRect_.y - barH - 14;
-            if (by < kToolbarH + 10) {
-                by = std::min(H - barH - 16, selectionRect_.y + selectionRect_.h + 14);
+            if (by < cr.y + 10) {
+                by = std::min(cr.y + cr.h - barH - 16, selectionRect_.y + selectionRect_.h + 14);
             }
             lassoBarRect_ = {bx, by, barW, barH};
             const int btnW = (barW - 2 * innerPad - 2 * gap) / 3;
@@ -1403,8 +1661,9 @@ private:
         std::vector<GeomPt> raw;
         raw.reserve(activeStroke_.pts.size());
         for (const auto& pt : activeStroke_.pts) raw.push_back({pt.nx, pt.ny, pt.p});
-        const float aspect = static_cast<float>(disp_.width()) /
-                             static_cast<float>(std::max(1, disp_.height() - kToolbarH));
+        const Rect pr = paperRect();
+        const float aspect = static_cast<float>(std::max(1, pr.w)) /
+                             static_cast<float>(std::max(1, pr.h));
         std::vector<GeomPt> snapped;
         if (!snapStrokeGeometry(raw, aspect, snapped)) {
             strokeSnapped_ = false;
@@ -1506,6 +1765,10 @@ private:
             pushUndoReplace(std::move(page().strokes));
             page().strokes.clear();
         }
+        if (backdropRgb_.empty()) {
+            page().aspect = 0.0f;
+            syncPaperGeometry();
+        }
         if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlClear));
         redrawCanvas(RefreshMode::Quality);
     }
@@ -1518,6 +1781,7 @@ private:
         }
         if (pageIndex_ > 0) {
             --pageIndex_;
+            syncPaperGeometry();
             if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlPagePrev));
             redrawAll(RefreshMode::Quality);
         }
@@ -1535,6 +1799,7 @@ private:
             pages_.emplace_back();
             pageIndex_ = pages_.size() - 1;
         }
+        syncPaperGeometry();
         if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlPageNext));
         redrawAll(RefreshMode::Quality);
     }
@@ -1547,6 +1812,7 @@ private:
         }
         pages_.insert(pages_.begin() + static_cast<std::ptrdiff_t>(pageIndex_ + 1), LocalPage{});
         ++pageIndex_;
+        syncPaperGeometry();
         if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlPageNew));
         redrawAll(RefreshMode::Quality);
     }
@@ -1563,6 +1829,7 @@ private:
         }
         if (!pages_.empty()) {
             pageIndex_ = std::min<size_t>(targetIdx, pages_.size() - 1);
+            syncPaperGeometry();
         }
         redrawAll(RefreshMode::Quality);
     }
@@ -1654,6 +1921,10 @@ private:
             OverviewCard c{};
             c.pageIndex = static_cast<uint16_t>(i);
             const auto& lp = pages_[i];
+            if (lp.aspect > 0.1f) {
+                if (lp.aspect < 0.95f) c.flags |= 0x04;
+                else if (lp.aspect > 1.05f) c.flags |= 0x08;
+            }
             const size_t maxS = std::min<size_t>(lp.strokes.size(), 200);
             c.strokes.reserve(maxS);
             for (size_t s = 0; s < maxS; ++s) {
@@ -1675,8 +1946,7 @@ private:
     }
 
     void layoutOverviewCards() {
-        const int W = disp_.width();
-        const int H = disp_.height();
+        const Rect cr = canvasRect();
         const int cols = landscape_ ? 4 : 3;
         const int rows = landscape_ ? 2 : 3;
         const int headerH = 88;
@@ -1688,23 +1958,24 @@ private:
 
         // Header action buttons
         const int btnH = 56;
-        const int btnY = kToolbarH + (headerH - btnH) / 2;
-        overviewCloseBtn_ = {W - padX - 156, btnY, 156, btnH};
+        const int btnY = cr.y + (headerH - btnH) / 2;
+        overviewCloseBtn_ = {cr.x + cr.w - padX - 156, btnY, 156, btnH};
         overviewNewBtn_ = {overviewCloseBtn_.x - 18 - 172, btnY, 172, btnH};
 
         // Pager buttons
         if (needPager) {
-            const int py = H - pagerH + (pagerH - btnH) / 2;
-            overviewPrevBtn_ = {W / 2 - 280, py, 176, btnH};
-            overviewNextBtn_ = {W / 2 + 104, py, 176, btnH};
+            const int py = cr.y + cr.h - pagerH + (pagerH - btnH) / 2;
+            const int midX = cr.x + cr.w / 2;
+            overviewPrevBtn_ = {midX - 280, py, 176, btnH};
+            overviewNextBtn_ = {midX + 104, py, 176, btnH};
         } else {
             overviewPrevBtn_ = {};
             overviewNextBtn_ = {};
         }
 
-        const int gridY = kToolbarH + headerH + 6;
-        const int availW = W - 2 * padX - (cols - 1) * gapX;
-        const int availH = H - gridY - pagerH - (rows - 1) * gapY;
+        const int gridY = cr.y + headerH + 6;
+        const int availW = cr.w - 2 * padX - (cols - 1) * gapX;
+        const int availH = (cr.y + cr.h) - gridY - pagerH - (rows - 1) * gapY;
         const int cardW = std::max(140, availW / cols);
         const int cardH = std::max(160, availH / rows);
         const int footerH = 56;
@@ -1712,7 +1983,7 @@ private:
         for (size_t i = 0; i < overviewCards_.size(); ++i) {
             const int col = static_cast<int>(i) % cols;
             const int row = static_cast<int>(i) / cols;
-            const int cx = padX + col * (cardW + gapX);
+            const int cx = cr.x + padX + col * (cardW + gapX);
             const int cy = gridY + row * (cardH + gapY);
             auto& c = overviewCards_[i];
             c.cardRect = {cx, cy, cardW, cardH};
@@ -1730,12 +2001,11 @@ private:
     }
 
     void drawOverview() {
-        const int W = disp_.width();
-        const int H = disp_.height();
+        const Rect cr = canvasRect();
         layoutOverviewCards();
 
         // Soft e-ink gray background so white page cards stand out crisply
-        gfx_.fillRect({0, kToolbarH, W, H - kToolbarH}, {235, 236, 240});
+        gfx_.fillRect(cr, {235, 236, 240});
 
         // Header title
         const size_t shownStart = overviewCards_.empty() ? 0 : (overviewOffset_ + 1);
@@ -1746,7 +2016,7 @@ private:
         } else {
             std::snprintf(hbuf, sizeof(hbuf), "PAGES (%zu)", overviewTotal_);
         }
-        gfx_.drawText(36, kToolbarH + 34, hbuf, 3, {24, 24, 28});
+        gfx_.drawText(cr.x + 36, cr.y + 34, hbuf, 3, {24, 24, 28});
 
         // Header buttons: [+ NEW] and [CLOSE]
         gfx_.fillRoundRect(overviewNewBtn_, 12, {255, 255, 255});
@@ -1779,7 +2049,26 @@ private:
                                  isCurrent ? accentCol : RGB{178, 180, 186},
                                  isCurrent ? 5 : 2);
 
-            const Rect& pr = c.previewRect;
+            const Rect& box = c.previewRect;
+            Rect pr = box;
+            const float cardAspect = (c.flags & 0x04) ? 0.78f : ((c.flags & 0x08) ? 1.40f : 0.0f);
+            if (cardAspect > 0.1f) {
+                const float boxA = static_cast<float>(std::max(1, box.w)) / static_cast<float>(std::max(1, box.h));
+                if (std::fabs(cardAspect / boxA - 1.0f) > 0.15f) {
+                    int fw = box.w, fh = box.h;
+                    if (boxA > cardAspect) {
+                        fh = box.h;
+                        fw = std::clamp(static_cast<int>(fh * cardAspect + 0.5f), 40, box.w);
+                    } else {
+                        fw = box.w;
+                        fh = std::clamp(static_cast<int>(fw / cardAspect + 0.5f), 40, box.h);
+                    }
+                    pr = {box.x + (box.w - fw) / 2, box.y + (box.h - fh) / 2, fw, fh};
+                    gfx_.fillRect(box, {238, 240, 244});
+                    gfx_.fillRect(pr, {255, 255, 255});
+                    gfx_.strokeRoundRect(pr, 4, {196, 198, 204}, 1);
+                }
+            }
             // 1. Optional slide / LaTeX composite thumbnail
             if (!c.thumbRgb.empty() && c.thumbW > 0 && c.thumbH > 0) {
                 gfx_.blitRgbFit(pr, c.thumbRgb.data(), c.thumbW, c.thumbH);
@@ -1898,7 +2187,7 @@ private:
             std::snprintf(gbuf, sizeof(gbuf), "%zu / %zu", curGrid, totalGrids);
             const std::string gtxt = gbuf;
             const int gw = gfx_.measureText(gtxt, 2);
-            gfx_.drawText(W / 2 - gw / 2, overviewPrevBtn_.y + (overviewPrevBtn_.h - 14) / 2,
+            gfx_.drawText(cr.x + cr.w / 2 - gw / 2, overviewPrevBtn_.y + (overviewPrevBtn_.h - 14) / 2,
                           gtxt, 2, {58, 60, 68});
         }
     }
@@ -2075,14 +2364,34 @@ private:
                     menuConfirmDelete_ = false;
                     syncWetInkTool();
                     switch (mb.action) {
-                        case BtnAction::MenuRotate:
-                            landscape_ = !landscape_;
-                            orientationLockedByUs_ = true;
-                            setWinmgrOrientationLock(landscape_ ? "R" : "U");
+                        case BtnAction::MenuBarTop:
+                            setToolbarEdge(ToolbarEdge::Top);
                             redrawAll(RefreshMode::Quality);
                             return true;
+                        case BtnAction::MenuBarBottom:
+                            setToolbarEdge(ToolbarEdge::Bottom);
+                            redrawAll(RefreshMode::Quality);
+                            return true;
+                        case BtnAction::MenuBarLeft:
+                            setToolbarEdge(ToolbarEdge::Left);
+                            redrawAll(RefreshMode::Quality);
+                            return true;
+                        case BtnAction::MenuBarRight:
+                            setToolbarEdge(ToolbarEdge::Right);
+                            redrawAll(RefreshMode::Quality);
+                            return true;
+                        case BtnAction::MenuRotate: {
+                            const bool targetLandscape = !landscape_;
+                            orientationLockedByUs_ = true;
+                            disp_.setOrientation(targetLandscape);
+                            setWinmgrOrientationLock(targetLandscape ? "R" : "U");
+                            // Wait for ConfigureNotify to fire fbink_reinit + layoutToolbar + redrawAll
+                            // with the new screen dimensions (avoids refreshing stale bounds mid-rotation).
+                            return true;
+                        }
                         case BtnAction::MenuLeftHand:
                             leftHanded_ = !leftHanded_;
+                            savePrefs();
                             layoutToolbar();
                             redrawAll(RefreshMode::Quality);
                             return true;
@@ -2116,7 +2425,7 @@ private:
             menuConfirmDelete_ = false;
             syncWetInkTool();
             redrawAll(RefreshMode::FastUi);
-            return (y < kToolbarH);
+            return toolbarRect().contains(x, y);
         }
 
         if (toolbarHidden_) {
@@ -2131,7 +2440,7 @@ private:
 
         if (overviewOpen_) {
             lastUiTapMs_ = nowMs;
-            if (y < kToolbarH) {
+            if (toolbarRect().contains(x, y)) {
                 handleToolbarTap(x, y);
             } else {
                 handleOverviewTap(x, y);
@@ -2144,7 +2453,7 @@ private:
             return handleLassoBarTap(x, y);
         }
 
-        if (y >= kToolbarH) return false;
+        if (!toolbarRect().contains(x, y)) return false;
         if (handleToolbarTap(x, y)) {
             lastUiTapMs_ = nowMs;
             return true;
@@ -2153,16 +2462,25 @@ private:
     }
 
     Rect expandedBtnRect(const ToolbarBtn& b) const {
-        if (b.action == BtnAction::CloseApp) {
-            // Extend CloseApp all the way to the top-right (or top-left in left-handed mode)
-            // screen edges so corner taps never fall into a dead margin.
-            if (!leftHanded_) {
-                const int lx = std::max(0, b.rect.x - 8);
-                return {lx, 0, disp_.width() - lx, kToolbarH};
+        const Rect tr = toolbarRect();
+        if (!toolbarIsVertical()) {
+            if (b.action == BtnAction::CloseApp) {
+                if (!leftHanded_) {
+                    const int lx = std::max(0, b.rect.x - 8);
+                    return {lx, tr.y, disp_.width() - lx, tr.h};
+                }
+                return {0, tr.y, b.rect.x + b.rect.w + 8, tr.h};
             }
-            return {0, 0, b.rect.x + b.rect.w + 8, kToolbarH};
+            return {b.rect.x - 3, tr.y, b.rect.w + 6, tr.h};
         }
-        return {b.rect.x - 3, 0, b.rect.w + 6, kToolbarH};
+        if (b.action == BtnAction::CloseApp) {
+            if (!leftHanded_) {
+                const int ty = std::max(0, b.rect.y - 8);
+                return {tr.x, ty, tr.w, disp_.height() - ty};
+            }
+            return {tr.x, 0, tr.w, b.rect.y + b.rect.h + 8};
+        }
+        return {tr.x, b.rect.y - 3, tr.w, b.rect.h + 6};
     }
 
     bool hitCloseBtn(int x, int y) const {
@@ -2293,6 +2611,15 @@ private:
             hydrated.push_back(std::move(s));
         }
 
+        // Optional backward-compatible 4-byte footer carrying per-page aspect ratio
+        float syncedAspect = 0.0f;
+        if (off + 4 <= buf.size() && buf[off] == 0xA5 && (buf[off + 1] & 0x01) != 0) {
+            const uint16_t a1000 = readU16(off + 2);
+            if (a1000 >= 350 && a1000 <= 3000) {
+                syncedAspect = static_cast<float>(a1000) / 1000.0f;
+            }
+        }
+
         const size_t safeCount = std::max<size_t>(1, std::min<size_t>(pageCnt, 2000));
         const size_t prevIdx = pageIndex_;
         if (prevIdx < pages_.size() && prevIdx != std::min<size_t>(pageIdx, safeCount - 1)) {
@@ -2305,6 +2632,7 @@ private:
         pages_.resize(safeCount);
         pageIndex_ = std::min<size_t>(pageIdx, pages_.size() - 1);
         pages_[pageIndex_].strokes = std::move(hydrated);
+        pages_[pageIndex_].aspect = syncedAspect;
         pages_[pageIndex_].undoStack.clear();
         pages_[pageIndex_].redoStack.clear();
         activeStroke_ = {};
@@ -2319,6 +2647,7 @@ private:
             widthIdx_ = (width_ < 2.3f) ? 0 : (width_ < 3.6f ? 1 : 2);
             saveToolMemory();
         }
+        syncPaperGeometry();
         syncWetInkTool();
         if (overviewOpen_) {
             redrawToolbar(RefreshMode::FastUi);
@@ -2433,8 +2762,9 @@ private:
     }
 
     void handleLassoPen(const PenEvent& e, float nx, float ny) {
-        const int W = disp_.width();
-        const int ch = std::max(1, disp_.height() - kToolbarH);
+        const Rect pr = paperRect();
+        const int cw = std::max(1, pr.w);
+        const int ch = std::max(1, pr.h);
         const RGB boxCol = disp_.hasColorPanel() ? RGB{25, 88, 210} : RGB{30, 30, 30};
 
         if (e.type == PenEvent::Type::Down) {
@@ -2482,7 +2812,7 @@ private:
             }
             if (lassoDragging_) {
                 lassoDragging_ = false;
-                const float dx = W > 1 ? static_cast<float>(lassoDragCur_.x - lassoDragStart_.x) / (W - 1) : 0.0f;
+                const float dx = cw > 1 ? static_cast<float>(lassoDragCur_.x - lassoDragStart_.x) / (cw - 1) : 0.0f;
                 const float dy = ch > 1 ? static_cast<float>(lassoDragCur_.y - lassoDragStart_.y) / (ch - 1) : 0.0f;
                 if (std::fabs(dx) > 0.002f || std::fabs(dy) > 0.002f) {
                     pushUndoReplace(page().strokes);
@@ -2521,9 +2851,9 @@ private:
     }
 
     void handlePenEvent(const PenEvent& e) {
-        const int W = disp_.width();
-        const int H = disp_.height();
-        const int ch = std::max(1, H - kToolbarH);
+        const Rect pr = paperRect();
+        const int cw = std::max(1, pr.w);
+        const int ch = std::max(1, pr.h);
 
         if (e.type == PenEvent::Type::DoubleClick) {
             if (opts_.doubleClickUndo) doUndo(true);
@@ -2552,7 +2882,7 @@ private:
         }
 
         // Tap on toolbar / collapsed pill / open `...` popover / Page Overview with stylus
-        const bool inUiZone = moreOpen_ || overviewOpen_ || (e.pos.y < kToolbarH);
+        const bool inUiZone = moreOpen_ || overviewOpen_ || toolbarRect().contains(e.pos.x, e.pos.y);
         if (inUiZone) {
             if (e.type == PenEvent::Type::Down) {
                 penOnToolbar_ = true;
@@ -2572,8 +2902,22 @@ private:
             return;
         }
 
-        const float nx = W > 1 ? static_cast<float>(e.pos.x) / (W - 1) : 0.0f;
-        const float ny = ch > 1 ? static_cast<float>(std::max(0, e.pos.y - kToolbarH)) / (ch - 1) : 0.0f;
+        // Ignore pen touches that begin in the gray margin outside an aspect-fitted paper sheet
+        if (e.type == PenEvent::Type::Down && !pr.contains(e.pos.x, e.pos.y)) {
+            penOutsidePaper_ = true;
+            penTouching_ = true;
+            return;
+        }
+        if (penOutsidePaper_) {
+            if (e.type == PenEvent::Type::Up || e.type == PenEvent::Type::Leave) {
+                penOutsidePaper_ = false;
+                penTouching_ = false;
+            }
+            return;
+        }
+
+        const float nx = cw > 1 ? static_cast<float>(std::clamp(e.pos.x - pr.x, 0, cw - 1)) / (cw - 1) : 0.0f;
+        const float ny = ch > 1 ? static_cast<float>(std::clamp(e.pos.y - pr.y, 0, ch - 1)) / (ch - 1) : 0.0f;
         const float np = map_.maxPressure > 0 ? static_cast<float>(e.pressure) / map_.maxPressure : 0.65f;
 
         // Dedicated Laser Pointer tool: glides red laser on Zoom (hover OR touch) without marking e-ink!
@@ -2623,6 +2967,10 @@ private:
                 eraseMutated_ = false;
                 eraseLocalAt(nx, ny);
             } else {
+                if (page().aspect <= 0.1f) {
+                    const Rect cr = canvasRect();
+                    page().aspect = static_cast<float>(std::max(1, cr.w)) / static_cast<float>(std::max(1, cr.h));
+                }
                 const uint8_t effTool = e.button ? 1 : tool_;
                 const uint8_t effColor = (effTool == 1 && color_ == 0) ? 2 : color_;
                 activeStroke_ = LocalStroke{};
@@ -2750,7 +3098,10 @@ private:
     Rect moreBtnRect_{};
     Rect moreMenuRect_{};
     Rect collapsedPillRect_{};
-    int statusDotX_ = 22;
+    Point statusDotPos_{22, kToolbarH / 2};
+    ToolbarEdge toolbarEdge_ = ToolbarEdge::Top;
+    ToolbarEdge portraitEdge_ = ToolbarEdge::Top;
+    ToolbarEdge landscapeEdge_ = ToolbarEdge::Top;
     bool leftHanded_ = false;
     bool toolbarHidden_ = false;
     bool moreOpen_ = false;
@@ -2809,6 +3160,7 @@ private:
     bool penInRange_ = false;
     bool penTouching_ = false;
     bool penOnToolbar_ = false;
+    bool penOutsidePaper_ = false;
     bool penEraserNear_ = false;
     bool penButtonNear_ = false;
     int64_t lastPenEventMs_ = 0;

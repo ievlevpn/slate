@@ -137,6 +137,7 @@ class Page:
     backdrop: str | None = None
     bookmark: str | None = None
     layers: list[dict[str, Any]] = field(default_factory=list)
+    aspect: float | None = None  # width/height when locked; None = follow live device orientation
     undo_stack: list[dict[str, Any]] = field(default_factory=list)
     redo_stack: list[dict[str, Any]] = field(default_factory=list)
 
@@ -147,6 +148,7 @@ class Page:
             "backdrop": self.backdrop,
             "bookmark": self.bookmark,
             "layers": self.layers,
+            "aspect": self.aspect,
             "canUndo": len(self.undo_stack) > 0,
             "canRedo": len(self.redo_stack) > 0,
         }
@@ -161,6 +163,8 @@ class Page:
             d["bookmark"] = self.bookmark
         if self.layers:
             d["layers"] = [dict(ly) for ly in self.layers]
+        if self.aspect is not None:
+            d["aspect"] = self.aspect
         return d
 
 
@@ -189,6 +193,7 @@ class BoardState:
         self.view: dict[str, Any] = default_view_settings()
 
         self.active_stroke: dict[str, Any] | None = None
+        self._active_stroke_prev_aspect: float | None = None
         self.active_erasing: bool = False
         self._ignored_stroke: bool = False
         self._erase_before_strokes: list[dict[str, Any]] | None = None
@@ -214,10 +219,27 @@ class BoardState:
         self.updated_at = int(time.time())
         self.dirty = True
 
-    def _make_page(self, backdrop: str | None = None) -> Page:
-        p = Page(page_id=self._next_page_id, backdrop=backdrop)
+    def _make_page(self, backdrop: str | None = None, aspect: float | None = None) -> Page:
+        p = Page(page_id=self._next_page_id, backdrop=backdrop, aspect=aspect)
         self._next_page_id += 1
         return p
+
+    def current_device_aspect(self) -> float:
+        dw = max(1, int(self.device.get("width", 1860)))
+        dh = max(1, int(self.device.get("height", 2480)))
+        return round(max(0.35, min(3.0, dw / dh)), 4)
+
+    def page_aspect(self, page: Page | None = None) -> float:
+        p = self.page if page is None else page
+        if p.aspect is not None and 0.35 <= p.aspect <= 3.0:
+            return p.aspect
+        return self.current_device_aspect()
+
+    def _stamp_page_aspect(self, page: Page | None = None) -> float:
+        p = self.page if page is None else page
+        if p.aspect is None:
+            p.aspect = self.current_device_aspect()
+        return p.aspect
 
     @property
     def page(self) -> Page:
@@ -308,6 +330,15 @@ class BoardState:
                 max_lid = max(max_lid, int(ly.get("id", 0)))
             bm = raw_p.get("bookmark")
             bm_str = str(bm).strip()[:80] if bm else None
+            raw_aspect = raw_p.get("aspect")
+            aspect_val: float | None = None
+            if isinstance(raw_aspect, (int, float)) and 0.35 <= float(raw_aspect) <= 3.0:
+                aspect_val = round(float(raw_aspect), 4)
+            elif "aspect" not in raw_p and (strokes or layers):
+                # Legacy pages saved before per-page orientation were written in portrait
+                # on Kindle Scribe (~1860x2376 / 1986x2544 => 0.78). Preserve portrait so
+                # switching to landscape never stretches existing notes!
+                aspect_val = 0.78
             loaded_pages.append(
                 Page(
                     page_id=pid,
@@ -315,6 +346,7 @@ class BoardState:
                     backdrop=raw_p.get("backdrop"),
                     bookmark=bm_str or None,
                     layers=layers,
+                    aspect=aspect_val,
                 )
             )
 
@@ -463,17 +495,29 @@ class BoardState:
 
     def _finish_stroke(self) -> list[dict[str, Any]]:
         s = self.active_stroke
+        prev_aspect = self._active_stroke_prev_aspect
         self.active_stroke = None
+        self._active_stroke_prev_aspect = None
         if s is None or not s["points"]:
             return []
+        if self.page.aspect is None:
+            self.page.aspect = self.current_device_aspect()
         self.page.strokes.append(s)
-        self._push_undo({"op": "add", "stroke": s})
+        self._push_undo(
+            {
+                "op": "add",
+                "stroke": s,
+                "prev_aspect": prev_aspect,
+                "after_aspect": self.page.aspect,
+            }
+        )
         self._touch()
         return [
             {
                 "type": "stroke_end",
                 "id": s["id"],
                 "pageIndex": self.current_index,
+                "pageAspect": self.page.aspect,
                 "canUndo": True,
                 "canRedo": False,
             }
@@ -762,8 +806,18 @@ class BoardState:
                 "width": self.width,
                 "points": [[x, y, pressure]],
             }
+            self._active_stroke_prev_aspect = self.page.aspect
+            if self.page.aspect is None:
+                self.page.aspect = self.current_device_aspect()
             self.active_stroke = stroke
-            out.append({"type": "stroke_start", "stroke": stroke, "pageIndex": self.current_index})
+            out.append(
+                {
+                    "type": "stroke_start",
+                    "stroke": stroke,
+                    "pageIndex": self.current_index,
+                    "pageAspect": self.page.aspect,
+                }
+            )
             return out
 
         if msg_type == MSG_PEN_MOVE:
@@ -821,10 +875,14 @@ class BoardState:
         if op == "add":
             sid = action["stroke"]["id"]
             self.page.strokes = [s for s in self.page.strokes if s["id"] != sid]
+            if not self.page.strokes and not self.page.backdrop and not self.page.layers and "prev_aspect" in action:
+                self.page.aspect = action["prev_aspect"]
         elif op == "replace_page_strokes":
             self.page.strokes = list(action["before"])
         elif op == "clear":
             self.page.strokes = list(action["strokes"])
+            if "prev_aspect" in action:
+                self.page.aspect = action["prev_aspect"]
         self.page.redo_stack.append(action)
         self._touch()
         return [self._page_event()]
@@ -836,10 +894,14 @@ class BoardState:
         op = action["op"]
         if op == "add":
             self.page.strokes.append(action["stroke"])
+            if self.page.aspect is None and "after_aspect" in action:
+                self.page.aspect = action["after_aspect"]
         elif op == "replace_page_strokes":
             self.page.strokes = list(action["after"])
         elif op == "clear":
             self.page.strokes = []
+            if not self.page.backdrop and not self.page.layers:
+                self.page.aspect = None
         self.page.undo_stack.append(action)
         self._touch()
         return [self._page_event()]
@@ -851,8 +913,16 @@ class BoardState:
             self._finish_erase()
         if not self.page.strokes:
             return []
-        self._push_undo({"op": "clear", "strokes": list(self.page.strokes)})
+        self._push_undo(
+            {
+                "op": "clear",
+                "strokes": list(self.page.strokes),
+                "prev_aspect": self.page.aspect,
+            }
+        )
         self.page.strokes = []
+        if not self.page.backdrop and not self.page.layers:
+            self.page.aspect = None
         self._touch()
         return [self._page_event()]
 
@@ -911,6 +981,7 @@ class BoardState:
             backdrop=src.backdrop,
             bookmark=src.bookmark,
             layers=cloned_layers,
+            aspect=src.aspect,
         )
         self._next_page_id += 1
         self.pages.insert(idx + 1, p)
@@ -989,6 +1060,31 @@ class BoardState:
         self._touch()
         return [self._page_event()]
 
+    def set_page_aspect(
+        self,
+        index: int | None = None,
+        *,
+        orientation: str | None = None,
+        aspect: float | None = None,
+    ) -> list[dict[str, Any]]:
+        idx = self.current_index if index is None else max(0, min(len(self.pages) - 1, int(index)))
+        target = self.pages[idx]
+        if orientation == "auto":
+            target.aspect = None
+        elif orientation in ("portrait", "landscape"):
+            dw = max(1, int(self.device.get("width", 1860)))
+            dh = max(1, int(self.device.get("height", 2480)))
+            short_side, long_side = min(dw, dh), max(dw, dh)
+            base_portrait = round(short_side / long_side, 4) if long_side > 0 else 0.78
+            base_landscape = round(long_side / short_side, 4) if short_side > 0 else 1.4
+            target.aspect = base_portrait if orientation == "portrait" else base_landscape
+        elif isinstance(aspect, (int, float)) and 0.35 <= float(aspect) <= 3.0:
+            target.aspect = round(float(aspect), 4)
+        else:
+            return []
+        self._touch()
+        return [self._page_event()]
+
     def add_layer(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
         kind = spec.get("kind")
         if kind not in ("image", "latex"):
@@ -1008,6 +1104,7 @@ class BoardState:
         if kind == "latex":
             layer["tex"] = str(spec.get("tex") or "")[:600]
             layer["color"] = max(0, min(4, int(spec.get("color", self.color))))
+        self._stamp_page_aspect()
         self.page.layers.append(layer)
         self._touch()
         return [self._page_event()]
@@ -1043,6 +1140,10 @@ class BoardState:
 
     def set_page_backdrop(self, asset_url: str | None) -> list[dict[str, Any]]:
         self.page.backdrop = asset_url
+        if asset_url is not None:
+            self._stamp_page_aspect()
+        elif not self.page.strokes and not self.page.layers:
+            self.page.aspect = None
         self._touch()
         return [self._page_event()]
 
