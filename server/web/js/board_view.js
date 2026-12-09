@@ -633,7 +633,10 @@ export class BoardView {
       syncLayout(true);
     });
 
-    this.store.on("stroke_start", () => this.scheduleLiveComposite());
+    this.store.on("stroke_start", () => {
+      syncLayout(false);
+      this.scheduleLiveComposite();
+    });
     this.store.on("stroke_pt", () => this.scheduleLiveComposite());
     this.store.on("ink_dirty", () => {
       this._liveCacheDirty = true;

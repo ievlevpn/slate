@@ -259,16 +259,16 @@ class LiveServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b.pages[0].aspect, 0.78)
         self.assertIsNone(b.pages[1].aspect)
 
-        async def read_sync_page_aspect(reader: asyncio.StreamReader) -> tuple[int, int]:
+        async def read_sync_page_footer(reader: asyncio.StreamReader) -> tuple[int, int, int]:
             head = await asyncio.wait_for(reader.readexactly(5), timeout=2.0)
             mtype, plen = struct.unpack("<BI", head)
             self.assertEqual(mtype, ss.MSG_SYNC_PAGE)
             payload = await asyncio.wait_for(reader.readexactly(plen), timeout=2.0)
-            self.assertGreaterEqual(len(payload), 14)
-            magic, flags, aspect_x1000 = struct.unpack("<BBH", payload[-4:])
-            self.assertEqual((magic, flags), (0xA5, 0x01))
+            self.assertGreaterEqual(len(payload), 22)
+            magic, flags, aspect_x1000, ack_pen_ms = struct.unpack("<BBHQ", payload[-12:])
+            self.assertEqual((magic, flags), (0xA5, 0x03))
             pidx = struct.unpack("<H", payload[:2])[0]
-            return pidx, aspect_x1000
+            return pidx, aspect_x1000, ack_pen_ms
 
         # Connect Kindle in LANDSCAPE (2648x1882 -> aspect 1.407)
         dev_r, dev_w = await asyncio.open_connection("127.0.0.1", self.server.tcp_port)
@@ -277,13 +277,13 @@ class LiveServerTests(unittest.IsolatedAsyncioTestCase):
             await dev_w.drain()
 
             # Page 0 is legacy portrait -> SYNC_PAGE sends aspect_x1000 == 780 (NOT stretched!)
-            pidx, a1000 = await read_sync_page_aspect(dev_r)
-            self.assertEqual((pidx, a1000), (0, 780))
+            pidx, a1000, ack0 = await read_sync_page_footer(dev_r)
+            self.assertEqual((pidx, a1000, ack0), (0, 780, 0))
 
             # Switch to blank page 1 -> SYNC_PAGE sends aspect_x1000 == 0 (auto/landscape)
             dev_w.write(struct.pack("<B", ss.MSG_CTRL_PAGE_NEXT))
             await dev_w.drain()
-            pidx1, a1000_1 = await read_sync_page_aspect(dev_r)
+            pidx1, a1000_1, _ = await read_sync_page_footer(dev_r)
             self.assertEqual((pidx1, a1000_1), (1, 0))
 
             # Write a stroke on page 1 while in landscape -> locks page 1 aspect to ~1.407
@@ -299,6 +299,15 @@ class LiveServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(b.pages[1].aspect)
             self.assertAlmostEqual(b.pages[1].aspect or 0.0, 2648 / 1882, places=3)
 
+            # Verify subsequent SYNC_PAGE echoes causal ack_pen_ms == 120
+            dev_w.write(struct.pack("<B", ss.MSG_CTRL_PAGE_PREV))
+            await dev_w.drain()
+            pidx_back, a_back, ack_after = await read_sync_page_footer(dev_r)
+            self.assertEqual((pidx_back, a_back, ack_after), (0, 780, 120))
+            dev_w.write(struct.pack("<B", ss.MSG_CTRL_PAGE_NEXT))
+            await dev_w.drain()
+            await read_sync_page_footer(dev_r)
+
             # Export PDF of mixed portrait (page 0) + landscape (page 1) deck
             pdf = export_board_to_pdf(b)
             boxes = re.findall(rb"/MediaBox \[0 0 ([0-9.]+) ([0-9.]+)\]", pdf)
@@ -307,6 +316,15 @@ class LiveServerTests(unittest.IsolatedAsyncioTestCase):
             w1, h1 = float(boxes[1][0]), float(boxes[1][1])
             self.assertLess(w0, h0)     # Page 0 is portrait
             self.assertGreater(w1, h1)  # Page 1 is landscape
+
+            # Erasing the last stroke unlocks page aspect; Undo restores landscape aspect!
+            b.handle_pen(ss.MSG_PEN_DOWN, 0.5, 0.5, 0.7, ss.FLAG_ERASER, 200)
+            b.handle_pen(ss.MSG_PEN_UP, 0.5, 0.5, 0.0, ss.FLAG_ERASER, 210)
+            self.assertEqual(len(b.pages[1].strokes), 0)
+            self.assertIsNone(b.pages[1].aspect)
+            b.undo()
+            self.assertEqual(len(b.pages[1].strokes), 1)
+            self.assertAlmostEqual(b.pages[1].aspect or 0.0, 2648 / 1882, places=3)
 
             # Clear page 1 resets aspect to None; Undo restores landscape aspect!
             b.clear_page()

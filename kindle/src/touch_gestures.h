@@ -81,6 +81,7 @@ private:
     double sumDy_ = 0.0;
     double maxFingerMove_ = 0.0;
     int completedFingers_ = 0;
+    double completedDx_[4] = {};
 };
 
 }  // namespace slate

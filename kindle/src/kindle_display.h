@@ -51,6 +51,7 @@ public:
     void enableMtkStylusMode();
     void setStylusStroke(bool active);
     void setOrientation(bool landscape);
+    bool reinitFb();
     int64_t lastPresentMs() const { return lastPresentMs_; }
     void closeWindow();
 

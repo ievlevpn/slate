@@ -24,6 +24,7 @@ TouchGesture TouchGestureRecognizer::feed(int type, int code, int value, int64_t
                         sumDy_ = 0.0;
                         maxFingerMove_ = 0.0;
                         completedFingers_ = 0;
+                        for (double& v : completedDx_) v = 0.0;
                     }
                     st.active = true;
                     st.hasStart = false;
@@ -34,9 +35,11 @@ TouchGesture TouchGestureRecognizer::feed(int type, int code, int value, int64_t
                 }
             } else if (st.active) {
                 if (st.hasStart) {
-                    sumDx_ += static_cast<double>(st.last.x - st.start.x);
+                    const double dx = static_cast<double>(st.last.x - st.start.x);
+                    sumDx_ += dx;
                     sumDy_ += static_cast<double>(st.last.y - st.start.y);
                     maxFingerMove_ = std::max(maxFingerMove_, st.maxMove);
+                    if (completedFingers_ < 4) completedDx_[completedFingers_] = dx;
                     ++completedFingers_;
                 }
                 st.active = false;
@@ -94,8 +97,12 @@ TouchGesture TouchGestureRecognizer::evaluate(int64_t t_ms) {
     const double avgDx = sumDx_ / completedFingers_;
     const double avgDy = sumDy_ / completedFingers_;
 
-    // 2-finger horizontal swipe -> page turn
-    if (maxFingers_ == 2 && std::fabs(avgDx) >= 140.0 && std::fabs(avgDx) >= 1.65 * std::fabs(avgDy)) {
+    // 2-finger horizontal swipe -> page turn (both fingers must move together in same direction,
+    // rejecting resting palm + single sliding finger)
+    if (maxFingers_ == 2 && completedFingers_ == 2 &&
+        std::fabs(avgDx) >= 140.0 && std::fabs(avgDx) >= 1.65 * std::fabs(avgDy) &&
+        completedDx_[0] * completedDx_[1] > 0.0 &&
+        std::fabs(completedDx_[0]) >= 90.0 && std::fabs(completedDx_[1]) >= 90.0) {
         return avgDx < 0.0 ? TouchGesture::TwoFingerSwipeLeft : TouchGesture::TwoFingerSwipeRight;
     }
     // 2-finger quick tap -> Undo

@@ -100,6 +100,8 @@ class SlateServer:
         self._tcp_server: asyncio.AbstractServer | None = None
         self._http_server: asyncio.AbstractServer | None = None
         self._active_device_writer: asyncio.StreamWriter | None = None
+        self._last_device_pen_ms: int = 0
+        self._last_device_name: str = ""
         self._last_synced_backdrop: Any = None
         self._backdrop_cache: dict[Any, bytes] = {}
         self._thumb_cache: dict[Any, tuple[int, int, int, bytes]] = {}
@@ -231,6 +233,10 @@ class SlateServer:
             shadow = bool(flags & FLAG_HELLO_SHADOW)
             color_panel = bool(flags & FLAG_HELLO_COLOR)
             self._last_synced_backdrop = None
+            if name and self._last_device_name and name != self._last_device_name:
+                self._last_device_pen_ms = 0
+            if name:
+                self._last_device_name = name
             self._log(
                 f"Device connected: {name!r} ({width}x{height}, p_max={max_p}, "
                 f"{'shadow' if shadow else 'standalone'}, {'color' if color_panel else 'bw'}) from {peer}"
@@ -252,6 +258,9 @@ class SlateServer:
                 if MSG_PEN_NEAR <= msg_type <= MSG_PEN_LEAVE:
                     raw = await reader.readexactly(15)
                     x, y, p, pflags, t_ms = unpack_pen_payload(raw)
+                    if msg_type in (MSG_PEN_UP, MSG_PEN_LEAVE) and t_ms > 0:
+                        if t_ms > self._last_device_pen_ms or (self._last_device_pen_ms - t_ms > 60000):
+                            self._last_device_pen_ms = t_ms
                     events = self.board.handle_pen(msg_type, x, y, p, pflags, t_ms)
                     await self.broadcast(events)
                 elif msg_type == MSG_SET_TOOL:
@@ -850,6 +859,7 @@ class SlateServer:
             width=self.board.width,
             strokes=self.board.page.strokes,
             page_aspect=self.board.page.aspect,
+            ack_pen_ms=self._last_device_pen_ms,
         )
         await self._send_to_device(frame)
         await self._sync_backdrop_to_device()

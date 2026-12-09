@@ -16,7 +16,7 @@ struct AppOptions {
     bool rawPen = true;
     bool allowWetInk = true;
     bool keepAwake = true;
-    bool doubleClickUndo = true;
+    bool doubleClickUndo = false;
     int disconnectTimeoutSec = 30;
     int idleTimeoutSec = 1200;
 };

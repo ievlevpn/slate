@@ -99,6 +99,7 @@ def pack_sync_page_frame(
     width: float,
     strokes: list[dict],
     page_aspect: float | None = None,
+    ack_pen_ms: int = 0,
 ) -> bytes:
     """Pack current page state & strokes for Server -> Kindle hydration."""
     capped_strokes = strokes[:4000]
@@ -134,11 +135,13 @@ def pack_sync_page_frame(
         for pt in pts:
             p_val = pt[2] if len(pt) > 2 else 0.65
             payload.extend(struct.pack("<HHH", _norm_u16(pt[0]), _norm_u16(pt[1]), _norm_u16(p_val)))
-    # Backward-compatible 4-byte footer: magic 0xA5, flags 0x01 (aspect present), uint16 aspect * 1000 (0 = auto)
+    # Backward-compatible footer:
+    #   magic 0xA5, flags (0x01=aspect, 0x02=ack_pen_ms u64), uint16 aspect_x1000 (0=auto), [uint64 ack_pen_ms]
     aspect_x1000 = 0
     if isinstance(page_aspect, (int, float)) and 0.35 <= float(page_aspect) <= 3.0:
         aspect_x1000 = max(350, min(3000, int(round(float(page_aspect) * 1000))))
-    payload.extend(struct.pack("<BBH", 0xA5, 0x01, aspect_x1000))
+    footer_flags = 0x01 | 0x02
+    payload.extend(struct.pack("<BBHQ", 0xA5, footer_flags, aspect_x1000, max(0, int(ack_pen_ms))))
     return struct.pack("<BI", MSG_SYNC_PAGE, len(payload)) + bytes(payload)
 
 

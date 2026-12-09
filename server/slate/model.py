@@ -531,14 +531,23 @@ class BoardState:
         self._erase_mutated = False
         if not mutated or before is None:
             return []
+        prev_aspect = self.page.aspect
+        aspect_unlocked = False
+        if not self.page.strokes and not self.page.backdrop and not self.page.layers and prev_aspect is not None:
+            self.page.aspect = None
+            aspect_unlocked = True
         self._push_undo(
             {
                 "op": "replace_page_strokes",
                 "before": before,
                 "after": list(self.page.strokes),
+                "prev_aspect": prev_aspect,
+                "after_aspect": self.page.aspect,
             }
         )
         self._touch()
+        if aspect_unlocked:
+            return [self._page_event()]
         return [{"type": "history", "canUndo": True, "canRedo": False}]
 
     def _get_stroke_bbox(self, stroke: dict[str, Any]) -> tuple[float, float, float, float] | None:
@@ -671,8 +680,19 @@ class BoardState:
                 for p in (s.get("points") or [])
             ]
             after[i] = s
+        prev_aspect = self.page.aspect
         self.page.strokes = after
-        self._push_undo({"op": "replace_page_strokes", "before": before, "after": list(after)})
+        if not self.page.strokes and not self.page.backdrop and not self.page.layers:
+            self.page.aspect = None
+        self._push_undo(
+            {
+                "op": "replace_page_strokes",
+                "before": before,
+                "after": list(after),
+                "prev_aspect": prev_aspect,
+                "after_aspect": self.page.aspect,
+            }
+        )
         self._touch()
         return [self._page_event()]
 
@@ -713,8 +733,19 @@ class BoardState:
                 after.append(ns)
         else:
             return []
+        prev_aspect = self.page.aspect
         self.page.strokes = after
-        self._push_undo({"op": "replace_page_strokes", "before": before, "after": list(after)})
+        if not self.page.strokes and not self.page.backdrop and not self.page.layers:
+            self.page.aspect = None
+        self._push_undo(
+            {
+                "op": "replace_page_strokes",
+                "before": before,
+                "after": list(after),
+                "prev_aspect": prev_aspect,
+                "after_aspect": self.page.aspect,
+            }
+        )
         self._touch()
         return [self._page_event()]
 
@@ -879,6 +910,8 @@ class BoardState:
                 self.page.aspect = action["prev_aspect"]
         elif op == "replace_page_strokes":
             self.page.strokes = list(action["before"])
+            if "prev_aspect" in action:
+                self.page.aspect = action["prev_aspect"]
         elif op == "clear":
             self.page.strokes = list(action["strokes"])
             if "prev_aspect" in action:
@@ -898,6 +931,8 @@ class BoardState:
                 self.page.aspect = action["after_aspect"]
         elif op == "replace_page_strokes":
             self.page.strokes = list(action["after"])
+            if "after_aspect" in action:
+                self.page.aspect = action["after_aspect"]
         elif op == "clear":
             self.page.strokes = []
             if not self.page.backdrop and not self.page.layers:

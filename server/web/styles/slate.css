@@ -91,7 +91,7 @@ html, body {
 body.presentation #stage,
 body.stage-mode #stage {
   padding: 0;
-  background: var(--board-bg);
+  background: var(--bg);
 }
 
 #boards-wrap {
@@ -131,7 +131,7 @@ body.dual-active .board-pane.live-pane {
 body.presentation .board-pane,
 body.stage-mode .board-pane {
   border-radius: 0;
-  box-shadow: none;
+  box-shadow: inset 0 0 0 1px var(--board-edge);
 }
 
 body.stage-mode.dual-active .board-pane.ref-pane,

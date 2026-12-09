@@ -275,6 +275,26 @@ void KindleDisplay::setOrientation(bool landscape) {
     XFlush(dpy_);
 }
 
+bool KindleDisplay::reinitFb() {
+    if (!fbOk_ || fb_ < 0) return false;
+    const int oldW = viewW_;
+    const int oldH = viewH_;
+    FBInkConfig cfg{};
+    cfg.is_quiet = true;
+    const int rc = fbink_reinit(fb_, &cfg);
+    (void)rc;
+    FBInkState st{};
+    fbink_get_state(&cfg, &st);
+    fbInverted_ = st.inverted_grayscale;
+    horiOrigin_ = st.view_hori_origin;
+    vertOrigin_ = st.view_vert_origin;
+    vertOffset_ = st.view_vert_offset;
+    viewW_ = static_cast<int>(st.view_width);
+    viewH_ = static_cast<int>(st.view_height);
+    if (stylusSupported_) initDirectFb();
+    return (viewW_ != oldW || viewH_ != oldH);
+}
+
 void KindleDisplay::beginStylusMode() {
     if (stylusModeActive_ || !stylusSupported_ || fb_ < 0) return;
     if (fbink_mtk_toggle_pen_mode(fb_, true) >= 0) {
@@ -432,6 +452,10 @@ void KindleDisplay::present(const CanvasGfx& gfx, Rect rect, RefreshMode mode) {
         }
     }
 
+    if (fbOk_ && viewW_ > 0 && viewH_ > 0 && ((w_ > h_) != (viewW_ > viewH_))) {
+        reinitFb();
+    }
+
     auto safeRefresh = [&](int left, int top, int rw, int rh, const FBInkConfig& rcfg) {
         if (viewW_ > 0 && viewH_ > 0) {
             if (left < 0) { rw += left; left = 0; }
@@ -542,24 +566,12 @@ std::vector<TouchEvent> KindleDisplay::pollX11(bool& exposed, bool& resized, boo
             if (ev.xconfigure.width > 0 && ev.xconfigure.height > 0 &&
                 (ev.xconfigure.width != w_ || ev.xconfigure.height != h_)) {
                 endStylusMode();
+                stylusStrokeWanted_ = false;
+                lastColorRefreshMs_ = 0;
                 w_ = ev.xconfigure.width;
                 h_ = ev.xconfigure.height;
                 updateOrigin();
-                if (fbOk_) {
-                    FBInkConfig cfg{};
-                    cfg.is_quiet = true;
-                    const int rc = fbink_reinit(fb_, &cfg);
-                    (void)rc;
-                    FBInkState st{};
-                    fbink_get_state(&cfg, &st);
-                    fbInverted_ = st.inverted_grayscale;
-                    horiOrigin_ = st.view_hori_origin;
-                    vertOrigin_ = st.view_vert_origin;
-                    vertOffset_ = st.view_vert_offset;
-                    viewW_ = static_cast<int>(st.view_width);
-                    viewH_ = static_cast<int>(st.view_height);
-                }
-                if (stylusSupported_) initDirectFb();
+                reinitFb();
                 initBacking();
                 resized = true;
             } else {

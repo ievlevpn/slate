@@ -155,10 +155,11 @@ void touchKeepAwake() {
     (void)rc;
 }
 
-void setWinmgrOrientationLock(const char* val) {
-    char cmd[128];
+void setWinmgrOrientationLock(const char* val, bool async = false) {
+    char cmd[160];
     std::snprintf(cmd, sizeof(cmd),
-                  "lipc-set-prop com.lab126.winmgr orientationLock %s >/dev/null 2>&1", val);
+                  "lipc-set-prop com.lab126.winmgr orientationLock %s >/dev/null 2>&1%s",
+                  val, async ? " &" : "");
     int rc = std::system(cmd);
     (void)rc;
 }
@@ -173,6 +174,7 @@ struct LocalStroke {
     uint8_t tool = 0;   // 0=pen, 1=highlighter, 3=marker, 4=pencil
     uint8_t color = 0;  // 0..4
     float width = 2.8f;
+    int64_t createdMs = 0;  // monotonic pen-up timestamp for causal SYNC_PAGE reconciliation
     std::vector<LocalPoint> pts;
     float minX = 0.0f, minY = 0.0f, maxX = 0.0f, maxY = 0.0f;
     bool bboxValid = false;
@@ -489,6 +491,10 @@ public:
                 const int64_t rem = 600 - (preNow - lastPenUpMs_);
                 pollMs = rem > 1 ? static_cast<int>(std::min<int64_t>(rem, 1500)) : 1;
             }
+            if (pendingRotateAtMs_ > 0) {
+                const int64_t rem = 850 - (preNow - pendingRotateAtMs_);
+                pollMs = std::min(pollMs, rem > 1 ? static_cast<int>(rem) : 1);
+            }
             // Hold-to-snap timer wakeup (only active while holding pen tip still mid-stroke)
             const bool snapArmed = snapEnabled_ && penTouching_ && !strokeSnapped_ && !snapCheckedAtHold_ &&
                                    tool_ != 5 && !activeStroke_.pts.empty() &&
@@ -554,6 +560,9 @@ public:
                     decoder_.setMapping(map_);
                     touchMap_.quarterTurns = newTurns;
                     touchGestures_.setMapping(touchMap_);
+                    if (disp_.reinitFb()) {
+                        redrawAll(RefreshMode::Quality);
+                    }
                 }
             }
 
@@ -576,6 +585,12 @@ public:
             auto touches = disp_.pollX11(exposed, resized, closed);
             if (closed) break;
             if (resized) {
+                pendingRotateAtMs_ = 0;
+                penTouching_ = false;
+                penOnToolbar_ = false;
+                penOutsidePaper_ = false;
+                penInRange_ = false;
+                disp_.setStylusStroke(false);
                 gfx_.resize(disp_.width(), disp_.height());
                 landscape_ = (disp_.width() > disp_.height());
                 toolbarEdge_ = landscape_ ? landscapeEdge_ : portraitEdge_;
@@ -599,21 +614,34 @@ public:
                 redrawAll(RefreshMode::Quality);
             } else if (exposed) {
                 redrawAll(RefreshMode::Quality);
+            } else if (pendingRotateAtMs_ > 0 && (now - pendingRotateAtMs_ >= 850)) {
+                // Fallback if winmgr did not emit ConfigureNotify after MenuRotate:
+                // repaint cleanly so the closed popover never appears stuck on screen.
+                pendingRotateAtMs_ = 0;
+                disp_.reinitFb();
+                redrawAll(RefreshMode::Quality);
             }
-            // Clear stale penInRange_ if a BTN_TOOL_PEN Leave event was ever missed near the bezel
-            if (penInRange_ && !penTouching_ && (now - lastPenEventMs_ >= 5000)) {
+            // Clear stale pen state if a BTN_TOUCH/BTN_TOOL_PEN release was ever missed
+            // (e.g., across rotation or near the bezel) so finger UI taps are never locked out.
+            if ((penInRange_ || penTouching_ || penOnToolbar_ || penOutsidePaper_) &&
+                (now - lastPenEventMs_ >= 3000)) {
                 penInRange_ = false;
+                penTouching_ = false;
+                penOnToolbar_ = false;
+                penOutsidePaper_ = false;
+                disp_.setStylusStroke(false);
             }
 
             for (const auto& t : touches) {
                 // Ignore X11 ButtonPress synthesized from stylus taps (already handled via raw Wacom evdev!).
-                // In the toolbar band, only block right after an actual pen touch (hover over the
-                // canvas never synthesizes an X11 ButtonPress), so finger taps on X work on the first try.
-                if (t.type == TouchEvent::Type::Down && !penTouching_) {
+                // Close (X) always bypasses stale pen guards so you can never be locked out of exiting.
+                if (t.type == TouchEvent::Type::Down) {
+                    const bool onClose = hitCloseBtn(t.x, t.y);
                     const bool inToolbar = toolbarRect().contains(t.x, t.y);
-                    const bool allowTouch = inToolbar
-                                                ? (now - lastPenTouchMs_ >= 250)
-                                                : (!penInRange_ && (now - lastPenEventMs_ >= 400));
+                    const bool allowTouch =
+                        onClose || (!penTouching_ &&
+                                    (inToolbar ? (now - lastPenTouchMs_ >= 250)
+                                               : (!penInRange_ && (now - lastPenEventMs_ >= 400))));
                     if (allowTouch && handleUiTap(t.x, t.y, now)) {
                         lastActivityMs = now;
                     }
@@ -630,7 +658,7 @@ public:
                         if (!evs.empty()) {
                             lastActivityMs = now;
                             lastPenEventMs_ = now;
-                            touchGestures_.suppressUntil(now + 380);
+                            touchGestures_.suppressUntil(now + 900);
                         }
                         for (const auto& pe : evs) handlePenEvent(pe);
                         if (decoder_.needsResync()) {
@@ -651,14 +679,17 @@ public:
                 }
             }
 
-            // Multi-touch finger gestures (2-finger swipe page turn, 2-finger tap Undo, 3-finger tap Redo)
+            // Multi-touch finger gestures: 2-finger horizontal swipe for page turn only.
+            // (2-finger/3-finger tap Undo/Redo disabled because resting palms on raw Kindle
+            // capacitive evdev frequently mimic 2-point taps and silently delete fresh ink.)
             if (touchSlot >= 0 && (pfds[touchSlot].revents & POLLIN)) {
                 for (;;) {
                     ssize_t n = ::read(touchFd, buf, sizeof buf);
                     if (n <= 0) break;
                     for (size_t i = 0; i < static_cast<size_t>(n) / sizeof(input_event); ++i) {
                         const TouchGesture g = touchGestures_.feed(buf[i].type, buf[i].code, buf[i].value, now);
-                        if (g != TouchGesture::None && !penTouching_ && !moreOpen_) {
+                        if (g != TouchGesture::None && !penTouching_ && !penInRange_ &&
+                            !moreOpen_ && (now - lastPenEventMs_ >= 900)) {
                             lastActivityMs = now;
                             if (overviewOpen_) {
                                 const size_t cap = overviewGridCap();
@@ -674,8 +705,6 @@ public:
                             } else {
                                 if (g == TouchGesture::TwoFingerSwipeLeft) doPageNext(true);
                                 else if (g == TouchGesture::TwoFingerSwipeRight) doPagePrev(true);
-                                else if (g == TouchGesture::TwoFingerTap) doUndo(true);
-                                else if (g == TouchGesture::ThreeFingerTap) doRedo(true);
                             }
                         }
                     }
@@ -2383,10 +2412,16 @@ private:
                         case BtnAction::MenuRotate: {
                             const bool targetLandscape = !landscape_;
                             orientationLockedByUs_ = true;
+                            penTouching_ = false;
+                            penOnToolbar_ = false;
+                            penOutsidePaper_ = false;
+                            penInRange_ = false;
+                            disp_.setStylusStroke(false);
+                            pendingRotateAtMs_ = nowMs;
                             disp_.setOrientation(targetLandscape);
-                            setWinmgrOrientationLock(targetLandscape ? "R" : "U");
-                            // Wait for ConfigureNotify to fire fbink_reinit + layoutToolbar + redrawAll
-                            // with the new screen dimensions (avoids refreshing stale bounds mid-rotation).
+                            setWinmgrOrientationLock(targetLandscape ? "R" : "U", true);
+                            // Wait for ConfigureNotify (with 850 ms fallback) so we never
+                            // deadlock winmgr or refresh stale pre-rotation FBInk bounds.
                             return true;
                         }
                         case BtnAction::MenuLeftHand:
@@ -2611,18 +2646,43 @@ private:
             hydrated.push_back(std::move(s));
         }
 
-        // Optional backward-compatible 4-byte footer carrying per-page aspect ratio
+        // Optional backward-compatible footer carrying per-page aspect and causal ack_pen_ms
         float syncedAspect = 0.0f;
-        if (off + 4 <= buf.size() && buf[off] == 0xA5 && (buf[off + 1] & 0x01) != 0) {
-            const uint16_t a1000 = readU16(off + 2);
-            if (a1000 >= 350 && a1000 <= 3000) {
-                syncedAspect = static_cast<float>(a1000) / 1000.0f;
+        bool hasAckPenMs = false;
+        uint64_t ackPenMs = 0;
+        if (off + 4 <= buf.size() && buf[off] == 0xA5) {
+            const uint8_t fflags = buf[off + 1];
+            if ((fflags & 0x01) != 0) {
+                const uint16_t a1000 = readU16(off + 2);
+                if (a1000 >= 350 && a1000 <= 3000) {
+                    syncedAspect = static_cast<float>(a1000) / 1000.0f;
+                }
+            }
+            if ((fflags & 0x02) != 0 && off + 12 <= buf.size()) {
+                hasAckPenMs = true;
+                for (int k = 0; k < 8; ++k) {
+                    ackPenMs |= static_cast<uint64_t>(buf[off + 4 + k]) << (k * 8);
+                }
             }
         }
 
         const size_t safeCount = std::max<size_t>(1, std::min<size_t>(pageCnt, 2000));
         const size_t prevIdx = pageIndex_;
-        if (prevIdx < pages_.size() && prevIdx != std::min<size_t>(pageIdx, safeCount - 1)) {
+        const size_t nextIdx = std::min<size_t>(pageIdx, safeCount - 1);
+        const bool samePage = (prevIdx == nextIdx && prevIdx < pages_.size());
+
+        // Preserve any locally completed strokes whose PenUp timestamp is newer than what
+        // the server had processed when it packed this SYNC_PAGE (eliminates strokes vanishing
+        // from Kindle while remaining on the computer during reconnects or pipelined commands!).
+        if (samePage && hasAckPenMs) {
+            for (auto& ls : pages_[prevIdx].strokes) {
+                if (ls.createdMs > 0 && static_cast<uint64_t>(ls.createdMs) > ackPenMs) {
+                    hydrated.push_back(std::move(ls));
+                }
+            }
+        }
+
+        if (prevIdx < pages_.size() && prevIdx != nextIdx) {
             // Release off-screen page strokes immediately so Kindle RAM stays O(1 page)
             // even across 200+ page semester files (server re-hydrates on page switch).
             std::vector<LocalStroke>().swap(pages_[prevIdx].strokes);
@@ -2630,13 +2690,19 @@ private:
             std::vector<UndoEntry>().swap(pages_[prevIdx].redoStack);
         }
         pages_.resize(safeCount);
-        pageIndex_ = std::min<size_t>(pageIdx, pages_.size() - 1);
+        pageIndex_ = nextIdx;
         pages_[pageIndex_].strokes = std::move(hydrated);
-        pages_[pageIndex_].aspect = syncedAspect;
+        if (syncedAspect > 0.1f || pages_[pageIndex_].strokes.empty()) {
+            pages_[pageIndex_].aspect = syncedAspect;
+        }
         pages_[pageIndex_].undoStack.clear();
         pages_[pageIndex_].redoStack.clear();
-        activeStroke_ = {};
-        activeStrokeDirty_ = {};
+
+        const bool keepActiveStroke = samePage && penTouching_ && !activeStroke_.pts.empty();
+        if (!keepActiveStroke) {
+            activeStroke_ = {};
+            activeStrokeDirty_ = {};
+        }
         clearSelection(false);
 
         templateId_ = tpl;
@@ -2651,6 +2717,10 @@ private:
         syncWetInkTool();
         if (overviewOpen_) {
             redrawToolbar(RefreshMode::FastUi);
+        } else if (keepActiveStroke) {
+            drawToolbar();
+            redrawCanvasWithActive(RefreshMode::Quality);
+            disp_.present(gfx_, toolbarRect(), RefreshMode::FastUi);
         } else {
             redrawAll(RefreshMode::Quality);
         }
@@ -3035,6 +3105,7 @@ private:
                 const bool needsSettle =
                     (disp_.hasColorPanel() && (activeStroke_.color != 0 || wasHi)) ||
                     (!wetDrawingThis && !wasHi);
+                activeStroke_.createdMs = e.t_ms;
                 activeStroke_.recomputeBBox();
                 page().strokes.push_back(std::move(activeStroke_));
                 if (wasSnapped) {
@@ -3118,6 +3189,7 @@ private:
     bool snapEnabled_ = true;
     bool landscape_ = false;
     bool orientationLockedByUs_ = false;
+    int64_t pendingRotateAtMs_ = 0;
     int batteryPct_ = -1;
     bool charging_ = false;
     std::string lastClockStr_ = "00:00";

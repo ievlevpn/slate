@@ -203,6 +203,17 @@ void testTouchGestures() {
     up(0, 4100);
     up(1, 4100);
     assert(syn(4100) == TouchGesture::TwoFingerTap);
+
+    // 8. Stationary palm + one sliding finger must NOT trigger 2-finger swipe!
+    down(0, 18, 900, 1200, 4500);
+    down(1, 19, 1000, 1300, 4500);
+    syn(4500);
+    move(0, 500, 1200, 4600);  // finger 0 moves -400 px
+    move(1, 1010, 1300, 4600); // palm contact stays put (+10 px)
+    syn(4600);
+    up(0, 4650);
+    up(1, 4650);
+    assert(syn(4650) == TouchGesture::None);
 }
 
 }  // namespace
