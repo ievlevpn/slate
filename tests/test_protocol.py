@@ -533,8 +533,15 @@ class LiveServerTests(unittest.IsolatedAsyncioTestCase):
                             },
                         })
                         await ws_recv_json(ws_r)  # page_state
-                        h5 = await asyncio.wait_for(dev_r.readexactly(5), timeout=2.0)
-                        t5, l5 = struct.unpack("<BI", h5)
+                        # Adding first layer to a blank page syncs updated page aspect then backdrop
+                        h5p = await asyncio.wait_for(dev_r.readexactly(5), timeout=2.0)
+                        t5p, l5p = struct.unpack("<BI", h5p)
+                        if t5p == ss.MSG_SYNC_PAGE:
+                            await asyncio.wait_for(dev_r.readexactly(l5p), timeout=2.0)
+                            h5 = await asyncio.wait_for(dev_r.readexactly(5), timeout=2.0)
+                            t5, l5 = struct.unpack("<BI", h5)
+                        else:
+                            t5, l5 = t5p, l5p
                         self.assertEqual(t5, ss.MSG_SYNC_BACKDROP)
                         self.assertGreater(l5, 5)
                         lp = await asyncio.wait_for(dev_r.readexactly(l5), timeout=2.0)
@@ -545,12 +552,18 @@ class LiveServerTests(unittest.IsolatedAsyncioTestCase):
                         # Tinted black ink pixels (0,0,0) must appear on the white canvas!
                         self.assertIn(b"\x00\x00\x00", comp_px)
 
-                        # Deleting the layer clears the Kindle backdrop back to empty!
+                        # Deleting the layer unlocks aspect and clears the Kindle backdrop back to empty!
                         lid = srv.board.page.layers[0]["id"]
                         await ws_send_json(ws_w, {"type": "delete_layer", "id": lid})
                         await ws_recv_json(ws_r)
-                        h6 = await asyncio.wait_for(dev_r.readexactly(5), timeout=2.0)
-                        t6, l6 = struct.unpack("<BI", h6)
+                        h6p = await asyncio.wait_for(dev_r.readexactly(5), timeout=2.0)
+                        t6p, l6p = struct.unpack("<BI", h6p)
+                        if t6p == ss.MSG_SYNC_PAGE:
+                            await asyncio.wait_for(dev_r.readexactly(l6p), timeout=2.0)
+                            h6 = await asyncio.wait_for(dev_r.readexactly(5), timeout=2.0)
+                            t6, l6 = struct.unpack("<BI", h6)
+                        else:
+                            t6, l6 = t6p, l6p
                         self.assertEqual((t6, l6), (ss.MSG_SYNC_BACKDROP, 0))
                     finally:
                         ws_w.close()

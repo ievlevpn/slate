@@ -54,6 +54,16 @@ TouchGesture TouchGestureRecognizer::feed(int type, int code, int value, int64_t
         return TouchGesture::None;
     }
 
+    if (type == mtev::kSyn && code == 3) {  // SYN_DROPPED: reset active touch slots so gestures never jam
+        slots_.clear();
+        activeCount_ = 0;
+        maxFingers_ = 0;
+        completedFingers_ = 0;
+        cancelled_ = true;
+        anyValidStart_ = false;
+        return TouchGesture::None;
+    }
+
     if (type != mtev::kSyn || code != mtev::kSynReport) return TouchGesture::None;
 
     // Update mapped positions for active slots

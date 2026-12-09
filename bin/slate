@@ -10,6 +10,8 @@
 #   ./bin/slate --usb         Route strokes over USB networking (192.168.15.201)
 #   ./bin/slate --tailscale   Route strokes over Tailscale SOCKS5h
 #   ./bin/slate --kindle H    Target a specific Scribe SSH host (e.g. root@192.168.15.244)
+#   ./bin/slate install-app   Install clickable Slate app icon (macOS/Linux/Windows)
+#   ./bin/slate logs          View live Slate log (~/.slate/slate.log)
 #   ./bin/slate stop          Stop Slate on both Kindle and laptop
 #   ./bin/slate demo          Run local simulator demo without a Kindle
 
@@ -49,7 +51,7 @@ EXTRA_KINDLE_ARGS=()
 
 if [[ $# -gt 0 ]]; then
     case "$1" in
-        start|stop|deploy|demo|setup|update|help|-h|--help)
+        start|stop|deploy|demo|setup|update|install-app|logs|help|-h|--help)
             CMD="$1"
             shift
             ;;
@@ -337,6 +339,25 @@ case "$CMD" in
                 deploy_to_kindle
             fi
         fi
+        exit 0
+        ;;
+
+    install-app)
+        if [[ ${#EXTRA_KINDLE_ARGS[@]} -gt 0 ]]; then
+            uv run python "$ROOT/server/install_app.py" "${EXTRA_KINDLE_ARGS[@]}"
+        else
+            uv run python "$ROOT/server/install_app.py"
+        fi
+        exit 0
+        ;;
+
+    logs)
+        LOG_FILE="$CONFIG_DIR/slate.log"
+        if [[ ! -f "$LOG_FILE" ]]; then
+            echo "[slate] no log file yet at $LOG_FILE"
+            exit 0
+        fi
+        tail -n 80 "$LOG_FILE"
         exit 0
         ;;
 

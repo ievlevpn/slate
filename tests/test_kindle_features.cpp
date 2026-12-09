@@ -214,6 +214,20 @@ void testTouchGestures() {
     up(0, 4650);
     up(1, 4650);
     assert(syn(4650) == TouchGesture::None);
+
+    // 9. SYN_DROPPED mid-touch must reset active slots so future 2-finger swipes keep working!
+    down(0, 20, 800, 1000, 5000);
+    syn(5000);
+    assert(rec.feed(mtev::kSyn, 3, 0, 5020) == TouchGesture::None);  // SYN_DROPPED (no lift event!)
+    down(0, 21, 1000, 1000, 5200);
+    down(1, 22, 1060, 1100, 5200);
+    syn(5200);
+    move(0, 700, 1000, 5300);
+    move(1, 760, 1100, 5300);
+    syn(5300);
+    up(0, 5360);
+    up(1, 5360);
+    assert(syn(5360) == TouchGesture::TwoFingerSwipeLeft);
 }
 
 }  // namespace

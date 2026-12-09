@@ -1,6 +1,7 @@
 """Slate — Kindle Scribe live blackboard server package."""
 
 from .app import SlateServer
+from .kindle_ctl import KindleController, SlateLogger
 from .model import BoardState, Page
 from .protocol import (
     FLAG_BUTTON,

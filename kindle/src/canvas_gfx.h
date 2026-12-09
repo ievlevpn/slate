@@ -43,6 +43,13 @@ struct Rect {
         int y2 = std::min(maxH, y + h);
         return {x1, y1, std::max(0, x2 - x1), std::max(0, y2 - y1)};
     }
+    Rect intersected(Rect o) const {
+        int x1 = std::max(x, o.x);
+        int y1 = std::max(y, o.y);
+        int x2 = std::min(x + w, o.x + o.w);
+        int y2 = std::min(y + h, o.y + o.h);
+        return {x1, y1, std::max(0, x2 - x1), std::max(0, y2 - y1)};
+    }
 };
 
 // Kindle e-ink paper palette (maps 1:1 to Slate's 5 semantic color slots)
@@ -112,11 +119,11 @@ public:
     void blitRgbFit(Rect dst, const uint8_t* srcRgb, int srcW, int srcH);
 
     // Draws a smooth thick round-cap segment and returns its bounding box.
-    Rect drawSegment(int x0, int y0, int x1, int y1, float radius, RGB c, uint8_t alpha = 255);
+    Rect drawSegment(int x0, int y0, int x1, int y1, float radius, RGB c, uint8_t alpha = 255, Rect clip = {});
 
     // Darken/min-channel blend for highlighters: flows naturally BEHIND black ink
     // with zero darker joints where consecutive stroke segments overlap!
-    Rect drawSegmentDarken(int x0, int y0, int x1, int y1, float radius, RGB tint);
+    Rect drawSegmentDarken(int x0, int y0, int x1, int y1, float radius, RGB tint, Rect clip = {});
 
     // Crisp vector icon centered inside `r`
     void drawIcon(Rect r, IconKind kind, RGB fg, RGB bg);

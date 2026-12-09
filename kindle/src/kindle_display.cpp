@@ -554,6 +554,10 @@ void KindleDisplay::present(const CanvasGfx& gfx, Rect rect, RefreshMode mode) {
     lastPresentMs_ = dispSteadyMs() - t0;
 }
 
+bool KindleDisplay::hasPendingX11() const {
+    return dpy_ != nullptr && XEventsQueued(dpy_, QueuedAlready) > 0;
+}
+
 std::vector<TouchEvent> KindleDisplay::pollX11(bool& exposed, bool& resized, bool& closed) {
     std::vector<TouchEvent> out;
     if (!dpy_) return out;

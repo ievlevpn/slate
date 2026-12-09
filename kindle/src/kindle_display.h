@@ -58,6 +58,7 @@ public:
     static void emergencyOff();
 
     void present(const CanvasGfx& gfx, Rect rect, RefreshMode mode);
+    bool hasPendingX11() const;
     std::vector<TouchEvent> pollX11(bool& exposed, bool& resized, bool& closed);
 
 private:

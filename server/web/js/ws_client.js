@@ -29,13 +29,63 @@ export class SlateStore {
     this.pages = [this.page];
     this.activeStroke = null;
     this.hover = null;
-    this.laserTrail = [];
+    this.laserStrokes = [];
+    this.activeLaser = null;
+    this.kindleCtl = null;
+    this.shutdownByUser = false;
+    this._unloading = false;
+    this._superseded = false;
+    this._tabId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
     this._listeners = new Map();
+
+    // Immediately drop WebSocket on tab close / BFCache navigation (prevents Firefox lingering sockets)
+    const closeOnUnload = () => {
+      this._unloading = true;
+      clearTimeout(this._reconnectTimer);
+      if (this.ws) {
+        try { this.ws.close(1000, "pagehide"); } catch {}
+        this.ws = null;
+        this.wsOpen = false;
+      }
+    };
+    window.addEventListener("pagehide", closeOnUnload);
+    window.addEventListener("beforeunload", closeOnUnload);
+
+    // Deduplicate background Presenter Studio tabs (not /stage) so clicking Slate.app twice
+    // doesn't leave a forgotten background tab secretly holding the background server alive.
+    const isStudioTab = location.pathname === "/" || location.pathname === "/index.html";
+    if (isStudioTab && typeof BroadcastChannel !== "undefined") {
+      try {
+        this._tabChannel = new BroadcastChannel("slate-studio-tabs");
+        this._tabChannel.onmessage = (ev) => {
+          const d = ev.data;
+          if (!d || d.id === this._tabId) return;
+          if (d.type === "studio_active" && document.hidden) {
+            this._superseded = true;
+            clearTimeout(this._reconnectTimer);
+            if (this.ws) {
+              try { this.ws.close(1000, "superseded"); } catch {}
+              this.ws = null;
+              this.wsOpen = false;
+              this.emit("status");
+            }
+          }
+        };
+        this._tabChannel.postMessage({ type: "studio_active", id: this._tabId });
+      } catch {}
+    }
+
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && !this.wsOpen) {
-        this._retryDelay = 400;
-        this._scheduleProbeReconnect();
+      if (!document.hidden && !this._unloading && !this.shutdownByUser) {
+        this._superseded = false;
+        if (this._tabChannel) {
+          try { this._tabChannel.postMessage({ type: "studio_active", id: this._tabId }); } catch {}
+        }
+        if (!this.wsOpen) {
+          this._retryDelay = 400;
+          this._scheduleProbeReconnect();
+        }
       }
     });
   }
@@ -94,6 +144,7 @@ export class SlateStore {
   // which otherwise stalls ALL tabs to 127.0.0.1:9877 in "Connecting..." for 10-60s!
   _scheduleProbeReconnect() {
     clearTimeout(this._reconnectTimer);
+    if (this.shutdownByUser || this._unloading || this._superseded) return;
     const base = this._retryDelay || 800;
     const delay = document.hidden ? Math.max(base, 3000) : base;
     this._retryDelay = Math.min(4000, Math.round(base * 1.4));
@@ -133,7 +184,17 @@ export class SlateStore {
         this.prevPage = msg.prevPage || null;
         this.pages = msg.pages || [this.page];
         this.activeStroke = msg.activeStroke || null;
+        this.laserStrokes = [];
+        this.activeLaser = null;
+        if (msg.kindleCtl) this.kindleCtl = msg.kindleCtl;
         this.emit("snapshot");
+        break;
+      case "kindle_ctl":
+        this.kindleCtl = msg.ctl;
+        this.emit("kindle_ctl", msg.ctl);
+        break;
+      case "log_line":
+        this.emit("log_line", msg.entry);
         break;
       case "device":
         this.device = msg.device;
@@ -154,6 +215,10 @@ export class SlateStore {
           this._syncCurrentIntoPages();
         }
         this.hover = null;
+        if (this.activeLaser) {
+          this.activeLaser.releasedAt = performance.now();
+          this.activeLaser = null;
+        }
         this.emit("stroke_start", msg.stroke);
         break;
       case "stroke_pt":
@@ -209,19 +274,46 @@ export class SlateStore {
         this.prevPage = msg.prevPage || null;
         if (msg.pages) this.pages = msg.pages;
         this.activeStroke = null;
-        this.emit("page_state", { slideDir: msg.slideDir || 0 });
+        this.laserStrokes = [];
+        this.activeLaser = null;
+        this.emit("page_state", { slideDir: msg.slideDir || 0, reason: msg.reason || "" });
         break;
       case "hover": {
         const now = performance.now();
         this.hover = { x: msg.x, y: msg.y, eraser: !!msg.eraser, laser: !!msg.laser, ts: now };
-        if (msg.laser) {
-          this.laserTrail.push({ x: msg.x, y: msg.y, ts: now });
-          if (this.laserTrail.length > 96) this.laserTrail.shift();
+        if (msg.laser && msg.laserDraw) {
+          if (msg.laserPhase === "start" || !this.activeLaser) {
+            const st = { points: [[msg.x, msg.y]], releasedAt: null };
+            this.laserStrokes.push(st);
+            if (this.laserStrokes.length > 12) this.laserStrokes.shift();
+            this.activeLaser = st;
+          } else {
+            const pts = this.activeLaser.points;
+            const last = pts[pts.length - 1];
+            const dx = msg.x - last[0];
+            const dy = msg.y - last[1];
+            if (dx * dx + dy * dy >= 0.0000014 && pts.length < 2048) {
+              pts.push([msg.x, msg.y]);
+            }
+          }
+        } else if (!msg.laser && this.activeLaser) {
+          this.activeLaser.releasedAt = now;
+          this.activeLaser = null;
         }
         break;
       }
+      case "laser_end":
+        if (this.activeLaser) {
+          this.activeLaser.releasedAt = performance.now();
+          this.activeLaser = null;
+        }
+        break;
       case "hover_leave":
         this.hover = null;
+        if (this.activeLaser) {
+          this.activeLaser.releasedAt = performance.now();
+          this.activeLaser = null;
+        }
         break;
     }
   }
@@ -278,5 +370,44 @@ export class SlateStore {
       body: blob,
     });
     return r.json();
+  }
+  async discoverKindle() {
+    const r = await fetch("/api/kindle/discover", { method: "POST" });
+    return r.json();
+  }
+  async saveKindleConfig(cfg) {
+    const r = await fetch("/api/kindle/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cfg),
+    });
+    return r.json();
+  }
+  async connectKindle(cfg = null) {
+    const r = await fetch("/api/kindle/connect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: cfg ? JSON.stringify(cfg) : "{}",
+    });
+    return r.json();
+  }
+  async disconnectKindle() {
+    const r = await fetch("/api/kindle/disconnect", { method: "POST" });
+    return r.json();
+  }
+  async updateSlate() {
+    const r = await fetch("/api/kindle/update", { method: "POST" });
+    return r.json();
+  }
+  async fetchLogs() {
+    const r = await fetch("/api/logs");
+    return r.json();
+  }
+  async shutdownServer() {
+    this.shutdownByUser = true;
+    clearTimeout(this._reconnectTimer);
+    try {
+      await fetch("/api/shutdown", { method: "POST" });
+    } catch {}
   }
 }

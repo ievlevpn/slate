@@ -370,21 +370,24 @@ export function renderPageBackground(
 }
 
 // Shape Assist: recognize clean geometric lines, ellipses/circles, and rectangles
-export function recognizeShape(points) {
+export function recognizeShape(points, aspect = 1.0) {
   if (!points || points.length < 8) return null;
-  const p0 = points[0];
-  const pN = points[points.length - 1];
+  const asp = Math.max(0.35, Math.min(3.0, Number(aspect) || 1.0));
+  const invAsp = 1.0 / asp;
+  const scaled = points.map(p => [p[0] * asp, p[1], p[2]]);
+  const p0 = scaled[0];
+  const pN = scaled[scaled.length - 1];
   const avgP = points.reduce((a, p) => a + (p[2] || 0.65), 0) / points.length;
 
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   let pathLen = 0;
-  for (let i = 0; i < points.length; i++) {
-    const [x, y] = points[i];
+  for (let i = 0; i < scaled.length; i++) {
+    const [x, y] = scaled[i];
     if (x < minX) minX = x;
     if (x > maxX) maxX = x;
     if (y < minY) minY = y;
     if (y > maxY) maxY = y;
-    if (i > 0) pathLen += Math.hypot(x - points[i - 1][0], y - points[i - 1][1]);
+    if (i > 0) pathLen += Math.hypot(x - scaled[i - 1][0], y - scaled[i - 1][1]);
   }
   const bw = maxX - minX;
   const bh = maxY - minY;
@@ -397,7 +400,7 @@ export function recognizeShape(points) {
     let maxDev = 0;
     const dx = (pN[0] - p0[0]) / direct;
     const dy = (pN[1] - p0[1]) / direct;
-    for (const pt of points) {
+    for (const pt of scaled) {
       const dev = Math.abs((pt[0] - p0[0]) * dy - (pt[1] - p0[1]) * dx);
       if (dev > maxDev) maxDev = dev;
     }
@@ -414,7 +417,7 @@ export function recognizeShape(points) {
       const out = [];
       for (let i = 0; i <= 24; i++) {
         const t = i / 24;
-        out.push([p0[0] + (x1 - p0[0]) * t, p0[1] + (y1 - p0[1]) * t, avgP]);
+        out.push([(p0[0] + (x1 - p0[0]) * t) * invAsp, p0[1] + (y1 - p0[1]) * t, avgP]);
       }
       return { kind: "line", points: out };
     }
@@ -430,16 +433,16 @@ export function recognizeShape(points) {
 
     // 2. Ellipse / Circle check
     let ellErrSum = 0;
-    for (const pt of points) {
+    for (const pt of scaled) {
       const nx = (pt[0] - cx) / rx;
       const ny = (pt[1] - cy) / ry;
       ellErrSum += Math.abs(Math.hypot(nx, ny) - 1.0);
     }
-    const meanEllErr = ellErrSum / points.length;
+    const meanEllErr = ellErrSum / scaled.length;
 
     // 3. Rectangle check (distance of each point to nearest box edge)
     let rectErrSum = 0;
-    for (const pt of points) {
+    for (const pt of scaled) {
       const d = Math.min(
         Math.abs(pt[0] - minX),
         Math.abs(pt[0] - maxX),
@@ -448,7 +451,7 @@ export function recognizeShape(points) {
       );
       rectErrSum += d / diag;
     }
-    const meanRectErr = rectErrSum / points.length;
+    const meanRectErr = rectErrSum / scaled.length;
 
     if (meanEllErr < 0.14 && meanEllErr < meanRectErr * 1.15) {
       const isCircle = Math.abs(rx - ry) / Math.max(rx, ry) < 0.16;
@@ -457,14 +460,22 @@ export function recognizeShape(points) {
       const out = [];
       for (let i = 0; i <= 64; i++) {
         const a = (i / 64) * Math.PI * 2;
-        out.push([cx + frx * Math.cos(a), cy + fry * Math.sin(a), avgP]);
+        out.push([
+          Math.max(0, Math.min(1, (cx + frx * Math.cos(a)) * invAsp)),
+          Math.max(0, Math.min(1, cy + fry * Math.sin(a))),
+          avgP,
+        ]);
       }
       return { kind: isCircle ? "circle" : "ellipse", points: out };
     }
 
     if (meanRectErr < 0.045) {
       const corners = [
-        [minX, minY], [maxX, minY], [maxX, maxY], [minX, maxY], [minX, minY],
+        [minX * invAsp, minY],
+        [maxX * invAsp, minY],
+        [maxX * invAsp, maxY],
+        [minX * invAsp, maxY],
+        [minX * invAsp, minY],
       ];
       const out = [];
       for (let e = 0; e < 4; e++) {

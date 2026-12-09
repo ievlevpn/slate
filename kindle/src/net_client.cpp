@@ -64,7 +64,10 @@ bool pollInbound(int fd, std::vector<uint8_t>& rxBuf, std::vector<InboundCmd>& o
         for (;;) {
             ssize_t n = ::recv(fd, tmp, sizeof(tmp), MSG_DONTWAIT);
             if (n == 0) return false;
-            if (n < 0) break;
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+                return false;
+            }
             rxBuf.insert(rxBuf.end(), tmp, tmp + n);
         }
         size_t off = 0;
@@ -405,13 +408,16 @@ void NetClient::run() {
         }
         if (!sendAll(fd, helloCopy.data(), helloCopy.size())) {
             ::close(fd);
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait_for(lk, std::chrono::milliseconds(backoffMs), [&] { return stop_; });
+            backoffMs = std::min(backoffMs * 2, 4000);
             continue;
         }
 
-        backoffMs = 400;
+        const int64_t connectedAtMs = steadyMs();
         connected_.store(true);
         everConnected_.store(true);
-        lastConnectedMs_.store(steadyMs());
+        lastConnectedMs_.store(connectedAtMs);
         notifyUi();
         std::fprintf(stderr, "[slate] connected to %s:%u%s\n", cfg_.host.c_str(),
                      static_cast<unsigned>(cfg_.port),
@@ -435,6 +441,7 @@ void NetClient::run() {
                 }
             }
 
+            bool isKeepaliveOnly = false;
             if (batch.empty()) {
                 if (shouldStop) break;
                 // Sleep deeply on BOTH socket (inbound / peer FIN) and netPipe_ (new outbound frame / stop)
@@ -468,6 +475,7 @@ void NetClient::run() {
                 if (steadyMs() - lastKeepaliveMs >= 8000) {
                     lastKeepaliveMs = steadyMs();
                     batch.push_back({0x1F});
+                    isKeepaliveOnly = true;
                 } else {
                     continue;
                 }
@@ -482,6 +490,16 @@ void NetClient::run() {
 
             if (!wireBuf.empty() && !sendAll(fd, wireBuf.data(), wireBuf.size())) {
                 alive = false;
+                // Put unsent frames back at the front of queue_ so strokes/PenUp are never silently lost!
+                if (!isKeepaliveOnly) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    for (auto it = batch.rbegin(); it != batch.rend(); ++it) {
+                        if (it->size() == 1 && (*it)[0] == 0x1F) continue;
+                        if (queue_.size() < kMaxQueueFrames) {
+                            queue_.push_front(std::move(*it));
+                        }
+                    }
+                }
             } else {
                 lastKeepaliveMs = steadyMs();
             }
@@ -493,11 +511,21 @@ void NetClient::run() {
             }
         }
 
+        const int64_t livedMs = steadyMs() - connectedAtMs;
+        if (livedMs >= 1500) {
+            backoffMs = 400;
+        } else {
+            backoffMs = std::min(backoffMs * 2, 4000);
+        }
         connected_.store(false);
         lastConnectedMs_.store(steadyMs());
         notifyUi();
         ::close(fd);
         std::fprintf(stderr, "[slate] disconnected\n");
+        if (livedMs < 1500 && !stopRequested_.load()) {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait_for(lk, std::chrono::milliseconds(backoffMs), [&] { return stop_; });
+        }
     }
 }
 

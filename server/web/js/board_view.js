@@ -8,6 +8,7 @@ import {
   normToBoard,
   recognizeShape,
   renderPageBackground,
+  smoothScreenPoints,
 } from "./ink_engine.js";
 import { onMathJaxReady, renderTexToSvg } from "./tex_svg.js";
 
@@ -17,7 +18,9 @@ export class BoardView {
     this.isStage = !!opts.isStage;
     this.onToast = opts.onToast || (() => {});
     this.onEditLayer = opts.onEditLayer || null;
+    this.onZoomChange = opts.onZoomChange || null;
 
+    this.stageEl = document.getElementById("stage");
     this.wrapEl = document.getElementById("boards-wrap");
     this.refPaneEl = document.getElementById("ref-pane");
     this.livePaneEl = document.getElementById("live-pane");
@@ -62,7 +65,18 @@ export class BoardView {
     this._imageCache = new Map();
     this._texCache = new Map();
     this._localDown = false;
+    this._localLaser = false;
     this._laserKeyHeld = false;
+    this._laserKeyDrawn = false;
+    this.zoom = 1;
+    this.panX = 0;
+    this.panY = 0;
+    this._spaceHeld = false;
+    this._panning = false;
+    this._panStartX = 0;
+    this._panStartY = 0;
+    this._panOrigX = 0;
+    this._panOrigY = 0;
 
     this._bindEvents();
     this._bindStore();
@@ -176,7 +190,50 @@ export class BoardView {
     }
 
     this._liveCacheDirty = true;
+    this._clampPan();
+    this._applyViewportTransform(false);
     this.renderAll();
+  }
+
+  _clampPan() {
+    if (this.zoom <= 1.001) {
+      this.zoom = 1;
+      this.panX = 0;
+      this.panY = 0;
+      return;
+    }
+    const dual = this.isDualVisible();
+    const totalW = dual ? (this.refW + this.boardW + 12) : this.boardW;
+    const totalH = this.boardH;
+    const maxX = Math.max(80, (totalW * this.zoom - window.innerWidth * 0.55) * 0.5 + 80);
+    const maxY = Math.max(80, (totalH * this.zoom - window.innerHeight * 0.55) * 0.5 + 80);
+    this.panX = Math.max(-maxX, Math.min(maxX, this.panX));
+    this.panY = Math.max(-maxY, Math.min(maxY, this.panY));
+  }
+
+  _applyViewportTransform(animate = false) {
+    if (this.isStage || !this.wrapEl) return;
+    this.wrapEl.classList.toggle("zooming", !animate && this.zoom > 1.001);
+    if (this.zoom <= 1.001) {
+      this.wrapEl.style.transform = "";
+    } else {
+      this.wrapEl.style.transform = `translate3d(${this.panX.toFixed(1)}px, ${this.panY.toFixed(1)}px, 0) scale(${this.zoom.toFixed(4)})`;
+    }
+    if (this.onZoomChange) this.onZoomChange(this.zoom);
+  }
+
+  resetZoom() {
+    if (this.isStage) return;
+    this.zoom = 1;
+    this.panX = 0;
+    this.panY = 0;
+    this._applyViewportTransform(true);
+  }
+
+  setSpacePan(held) {
+    if (this.isStage) return;
+    this._spaceHeld = !!held;
+    document.body.classList.toggle("space-pan", this._spaceHeld && this.zoom > 1.001);
   }
 
   _getTexImage(tex, colorHex) {
@@ -263,8 +320,9 @@ export class BoardView {
         const onMove = (ev) => {
           if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 2) return;
           moved = true;
-          const dx = (ev.clientX - startX) / Math.max(1, this.boardW);
-          const dy = (ev.clientY - startY) / Math.max(1, this.boardH);
+          const scale = Math.max(0.25, this.zoom || 1);
+          const dx = (ev.clientX - startX) / Math.max(1, this.boardW * scale);
+          const dy = (ev.clientY - startY) / Math.max(1, this.boardH * scale);
           if (mode === "move") {
             cur.x = Math.max(-0.1, Math.min(0.95, orig.x + dx));
             cur.y = Math.max(-0.1, Math.min(0.95, orig.y + dy));
@@ -460,7 +518,7 @@ export class BoardView {
   }
 
   animateSlide(dir) {
-    if (!dir) return;
+    if (!dir || this.zoom > 1.001) return;
     this.wrapEl.classList.remove("anim-next", "anim-prev");
     void this.wrapEl.offsetWidth;
     this.wrapEl.classList.add(dir > 0 ? "anim-next" : "anim-prev");
@@ -500,17 +558,93 @@ export class BoardView {
     return (crop.top || 0) > 0 || (crop.bottom || 0) > 0 || (crop.left || 0) > 0 || (crop.right || 0) > 0;
   }
 
+  _drawSmoothLaserStroke(ctx, rawNormPts, rot, alpha) {
+    if (!rawNormPts || !rawNormPts.length || alpha <= 0.005) return;
+    const mapped = rawNormPts.map(([nx, ny]) => {
+      const [x, y] = normToBoard(nx, ny, rot, this.boardW, this.boardH);
+      return [x, y, 0.5];
+    });
+    if (mapped.length === 1) {
+      const [x, y] = mapped[0];
+      ctx.save();
+      ctx.fillStyle = `rgba(255, 45, 85, ${(0.35 * alpha).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(x, y, 6.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = `rgba(255, 240, 244, ${(0.95 * alpha).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(x, y, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+      return;
+    }
+
+    // One-Euro de-jitter + spatial decimation + single continuous quadratic Bezier curve
+    // eliminates piecewise-linear kinks and per-segment round-cap dots completely.
+    const sm = smoothScreenPoints(mapped);
+    const pts = [sm[0]];
+    for (let i = 1; i < sm.length - 1; i++) {
+      const prev = pts[pts.length - 1];
+      const dx = sm[i][0] - prev[0];
+      const dy = sm[i][1] - prev[1];
+      if (dx * dx + dy * dy >= 4.0) pts.push(sm[i]);
+    }
+    pts.push(sm[sm.length - 1]);
+
+    const tracePath = () => {
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      if (pts.length === 2) {
+        ctx.lineTo(pts[1][0], pts[1][1]);
+      } else {
+        for (let i = 1; i < pts.length - 1; i++) {
+          const midX = (pts[i][0] + pts[i + 1][0]) * 0.5;
+          const midY = (pts[i][1] + pts[i + 1][1]) * 0.5;
+          ctx.quadraticCurveTo(pts[i][0], pts[i][1], midX, midY);
+        }
+        const last = pts[pts.length - 1];
+        ctx.lineTo(last[0], last[1]);
+      }
+    };
+
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    // Pass 1: Soft wide neon halo
+    ctx.strokeStyle = `rgba(255, 45, 85, ${(0.22 * alpha).toFixed(3)})`;
+    ctx.lineWidth = 10.0;
+    tracePath();
+    ctx.stroke();
+
+    // Pass 2: Crisp crimson beam
+    ctx.strokeStyle = `rgba(255, 45, 85, ${(0.88 * alpha).toFixed(3)})`;
+    ctx.lineWidth = 4.2;
+    tracePath();
+    ctx.stroke();
+
+    // Pass 3: Bright hot core
+    ctx.strokeStyle = `rgba(255, 240, 244, ${(0.96 * alpha).toFixed(3)})`;
+    ctx.lineWidth = 1.65;
+    tracePath();
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
   _renderFx(now) {
-    const TRAIL_MS = 320;
-    if (this.store.laserTrail.length > 0) {
-      this.store.laserTrail = this.store.laserTrail.filter(pt => now - pt.ts < TRAIL_MS);
+    const FADE_MS = 380;
+    if (this.store.laserStrokes.length > 0) {
+      this.store.laserStrokes = this.store.laserStrokes.filter(
+        (st) => st.releasedAt === null || (now - st.releasedAt) < FADE_MS
+      );
     }
     const h = this.store.hover;
     const hasHover = !!(h && now - h.ts < 2500);
-    const hasTrail = this.store.laserTrail.length > 1;
+    const hasLaser = this.store.laserStrokes.length > 0;
     const hasCrop = this._hasCropOverlay();
 
-    if (!hasHover && !hasTrail && !hasCrop) {
+    if (!hasHover && !hasLaser && !hasCrop) {
       if (this._fxHadContent) {
         this.live.fxCtx.clearRect(0, 0, this.boardW, this.boardH);
         this._fxHadContent = false;
@@ -528,31 +662,15 @@ export class BoardView {
     const rot = this.store.view.rotation || 0;
     const theme = getTheme(this.store.view.theme);
 
-    if (hasTrail) {
-      ctx.save();
-      ctx.lineCap = "round";
-      ctx.lineJoin = "round";
-      for (let i = 1; i < this.store.laserTrail.length; i++) {
-        const a = this.store.laserTrail[i - 1];
-        const b = this.store.laserTrail[i];
-        const life = Math.max(0, 1 - (now - b.ts) / TRAIL_MS);
-        const [ax, ay] = normToBoard(a.x, a.y, rot, this.boardW, this.boardH);
-        const [bx, by] = normToBoard(b.x, b.y, rot, this.boardW, this.boardH);
-        ctx.strokeStyle = `rgba(255, 45, 85, ${(life * 0.34).toFixed(3)})`;
-        ctx.lineWidth = 1.4 + life * 4.2;
-        ctx.beginPath();
-        ctx.moveTo(ax, ay);
-        ctx.lineTo(bx, by);
-        ctx.stroke();
-
-        ctx.strokeStyle = `rgba(255, 228, 234, ${(life * 0.90).toFixed(3)})`;
-        ctx.lineWidth = 0.8 + life * 1.4;
-        ctx.beginPath();
-        ctx.moveTo(ax, ay);
-        ctx.lineTo(bx, by);
-        ctx.stroke();
+    if (hasLaser) {
+      for (const st of this.store.laserStrokes) {
+        let alpha = 1.0;
+        if (st.releasedAt !== null) {
+          const t = Math.max(0, Math.min(1, (now - st.releasedAt) / FADE_MS));
+          alpha = (1 - t) * (1 - t);
+        }
+        this._drawSmoothLaserStroke(ctx, st.points, rot, alpha);
       }
-      ctx.restore();
     }
 
     if (hasHover) {
@@ -648,7 +766,8 @@ export class BoardView {
       this._compositeLive();
       // Shape Assist runs on Presenter Studio (so /stage receives the canonical snapped stroke)
       if (!this.isStage && this.store.view.shapeAssist && finished && finished.tool === "pen" && !finished.snapped) {
-        const shape = recognizeShape(finished.points);
+        const aspect = this.boardW / Math.max(1, this.boardH);
+        const shape = recognizeShape(finished.points, aspect);
         if (shape) {
           this.store.send({ type: "snap_stroke", id: finished.id, points: shape.points });
           this.onToast(`Snapped ${shape.kind}`);
@@ -666,18 +785,93 @@ export class BoardView {
     window.addEventListener("resize", () => this.resize());
     if (this.isStage) return;
 
+    // Studio-only trackpad pinch / Cmd+Scroll zoom & pan (never affects /stage)
+    if (this.stageEl) {
+      this.stageEl.addEventListener("wheel", (e) => {
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          const prevZoom = this.zoom;
+          // Smooth exponential zoom (handles both trackpad pinch small deltas and mouse wheel)
+          const factor = Math.exp(-e.deltaY * 0.008);
+          let nextZoom = Math.max(1.0, Math.min(4.0, prevZoom * factor));
+          if (nextZoom < 1.02) {
+            this.zoom = 1;
+            this.panX = 0;
+            this.panY = 0;
+          } else {
+            const stageRect = this.stageEl.getBoundingClientRect();
+            const cx = e.clientX - (stageRect.left + stageRect.width * 0.5);
+            const cy = e.clientY - (stageRect.top + stageRect.height * 0.5);
+            const ratio = nextZoom / prevZoom;
+            this.panX = cx - (cx - this.panX) * ratio;
+            this.panY = cy - (cy - this.panY) * ratio;
+            this.zoom = nextZoom;
+            this._clampPan();
+          }
+          this._applyViewportTransform(false);
+        } else if (this.zoom > 1.001) {
+          e.preventDefault();
+          this.panX -= e.deltaX;
+          this.panY -= e.deltaY;
+          this._clampPan();
+          this._applyViewportTransform(false);
+        }
+      }, { passive: false });
+
+      this.stageEl.addEventListener("pointerdown", (e) => {
+        if (this.zoom <= 1.001) return;
+        if (e.button === 1 || (e.button === 0 && this._spaceHeld)) {
+          e.preventDefault();
+          e.stopPropagation();
+          this._panning = true;
+          this._panStartX = e.clientX;
+          this._panStartY = e.clientY;
+          this._panOrigX = this.panX;
+          this._panOrigY = this.panY;
+          document.body.classList.add("panning");
+          const onMove = (ev) => {
+            if (!this._panning) return;
+            this.panX = this._panOrigX + (ev.clientX - this._panStartX);
+            this.panY = this._panOrigY + (ev.clientY - this._panStartY);
+            this._clampPan();
+            this._applyViewportTransform(false);
+          };
+          const onUp = () => {
+            this._panning = false;
+            document.body.classList.remove("panning");
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+          };
+          window.addEventListener("pointermove", onMove);
+          window.addEventListener("pointerup", onUp);
+        }
+      }, true);
+    }
+
     const canvas = this.live.ink;
-    canvas.addEventListener("pointerdown", (e) => {
-      if (e.button === 2) return;
-      canvas.setPointerCapture(e.pointerId);
+    const pointerToNorm = (e) => {
       const rect = canvas.getBoundingClientRect();
-      const [nx, ny] = boardToNorm(e.clientX - rect.left, e.clientY - rect.top, this.store.view.rotation || 0, this.boardW, this.boardH);
-      if (this._laserKeyHeld || this.store.tool.tool === "laser") {
+      return boardToNorm(
+        e.clientX - rect.left,
+        e.clientY - rect.top,
+        this.store.view.rotation || 0,
+        Math.max(1, rect.width),
+        Math.max(1, rect.height)
+      );
+    };
+
+    canvas.addEventListener("pointerdown", (e) => {
+      if (this._panning || e.button === 1 || (this._spaceHeld && this.zoom > 1.001)) return;
+      canvas.setPointerCapture(e.pointerId);
+      const [nx, ny] = pointerToNorm(e);
+      if (e.button === 2 || this._laserKeyHeld || this.store.tool.tool === "laser") {
         this._localDown = true;
-        this.store.send({ type: "local_pen", phase: "near", x: nx, y: ny, laser: true });
+        this._localLaser = true;
+        this.store.send({ type: "local_pen", phase: "down", x: nx, y: ny, laser: true });
         return;
       }
       this._localDown = true;
+      this._localLaser = false;
       const p = e.pressure > 0 && e.pointerType !== "mouse" ? e.pressure : 0.65;
       this.store.send({
         type: "local_pen",
@@ -690,9 +884,20 @@ export class BoardView {
     });
 
     canvas.addEventListener("pointermove", (e) => {
-      const rect = canvas.getBoundingClientRect();
-      const [nx, ny] = boardToNorm(e.clientX - rect.left, e.clientY - rect.top, this.store.view.rotation || 0, this.boardW, this.boardH);
-      if (this._laserKeyHeld || e.buttons === 2 || this.store.tool.tool === "laser") {
+      if (this._panning) return;
+      const [nx, ny] = pointerToNorm(e);
+      if (this._localDown && this._localLaser) {
+        this.store.send({ type: "local_pen", phase: "move", x: nx, y: ny, laser: true });
+        return;
+      }
+      if (this._laserKeyHeld) {
+        const phase = this._laserKeyDrawn ? "move" : "down";
+        this._laserKeyDrawn = true;
+        this.store.send({ type: "local_pen", phase, x: nx, y: ny, laser: true });
+        return;
+      }
+      if (this.store.tool.tool === "laser") {
+        // Hovering laser pointer dot (without leaving a trail until mouse is pressed)
         this.store.send({ type: "local_pen", phase: "near", x: nx, y: ny, laser: true });
         return;
       }
@@ -710,17 +915,34 @@ export class BoardView {
 
     const endLocal = () => {
       if (!this._localDown) return;
+      const wasLaser = this._localLaser;
       this._localDown = false;
-      if (this.store.tool.tool === "laser") return;
+      this._localLaser = false;
+      if (wasLaser) {
+        this.store.send({ type: "local_pen", phase: "up", laser: true });
+        return;
+      }
       this.store.send({ type: "local_pen", phase: "up" });
     };
     canvas.addEventListener("pointerup", endLocal);
     canvas.addEventListener("pointercancel", endLocal);
+    canvas.addEventListener("pointerleave", () => {
+      if (!this._localDown && this.store.tool.tool === "laser") {
+        this.store.send({ type: "local_pen", phase: "leave", laser: true });
+      }
+    });
     canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   }
 
   setLaserKey(held) {
+    if (held === this._laserKeyHeld) return;
     this._laserKeyHeld = held;
-    if (!held) this.store.send({ type: "local_pen", phase: "leave" });
+    if (!held) {
+      if (this._laserKeyDrawn) {
+        this._laserKeyDrawn = false;
+        this.store.send({ type: "local_pen", phase: "up", laser: true });
+      }
+      this.store.send({ type: "local_pen", phase: "leave", laser: true });
+    }
   }
 }

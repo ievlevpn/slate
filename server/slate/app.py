@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote
 
 from .image_utils import encode_page_composite_for_kindle
+from .kindle_ctl import KindleController, SlateLogger
 from .model import BoardState
 from .pdf_export import export_board_to_pdf
 from .pdf_import import render_pdf_to_pngs
@@ -76,6 +77,7 @@ class SlateServer:
         data_dir: Path | None = None,
         persist: bool = True,
         verbose: bool = True,
+        auto_exit: bool = False,
     ) -> None:
         self.tcp_host = tcp_host
         self.tcp_port = tcp_port
@@ -83,6 +85,31 @@ class SlateServer:
         self.http_port = http_port
         self.persist = persist
         self.verbose = verbose
+        self.auto_exit = auto_exit
+
+        resolved_dir = (
+            Path(data_dir).expanduser()
+            if data_dir is not None
+            else (Path.home() / ".slate")
+        )
+        self.data_dir = resolved_dir
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self.shutdown_event: asyncio.Event | None = None
+        self._ws_ever_connected: bool = False
+        self._last_active_ts: float = time.monotonic()
+
+        self.logger = SlateLogger(
+            resolved_dir / "slate.log" if persist else None,
+            echo_stdout=verbose,
+            on_line=self._on_log_line,
+        )
+        self.kindle_ctl = KindleController(
+            data_dir=resolved_dir,
+            tcp_port=tcp_port,
+            logger=self.logger,
+            on_state=self._on_kindle_ctl_state,
+            auto_exit=auto_exit,
+        )
 
         self.store = SessionStore(data_dir) if persist else None
         self.board = BoardState()
@@ -97,20 +124,56 @@ class SlateServer:
                 self.store.save_session(self.board.to_storage())
 
         self.ws_clients: set[WSClient] = set()
+        self._log_subscribers: set[WSClient] = set()
         self._tcp_server: asyncio.AbstractServer | None = None
         self._http_server: asyncio.AbstractServer | None = None
         self._active_device_writer: asyncio.StreamWriter | None = None
         self._last_device_pen_ms: int = 0
         self._last_device_name: str = ""
         self._last_synced_backdrop: Any = None
+        self._backdrop_sync_gen: int = 0
         self._backdrop_cache: dict[Any, bytes] = {}
         self._thumb_cache: dict[Any, tuple[int, int, int, bytes]] = {}
         self._save_task: asyncio.Task[None] | None = None
 
     def _log(self, msg: str) -> None:
-        if self.verbose:
-            ts = time.strftime("%H:%M:%S")
-            print(f"[{ts}] {msg}", flush=True)
+        self.logger.log(msg, source="server")
+
+    def _schedule_ws_event(self, ev: dict[str, Any]) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed() or not self.ws_clients:
+            return
+        try:
+            loop.call_soon_threadsafe(lambda: asyncio.create_task(self.broadcast([ev])))
+        except RuntimeError:
+            pass
+
+    def _on_log_line(self, entry: dict[str, Any]) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed() or not self._log_subscribers:
+            return
+        raw = WSClient.encode_frame(
+            0x1, json.dumps({"type": "log_line", "entry": entry}, separators=(",", ":")).encode("utf-8")
+        )
+        def _send() -> None:
+            dead: list[WSClient] = []
+            for client in list(self._log_subscribers):
+                if not client.send_raw_nowait(raw):
+                    dead.append(client)
+            for c in dead:
+                self._log_subscribers.discard(c)
+        try:
+            loop.call_soon_threadsafe(_send)
+        except RuntimeError:
+            pass
+
+    def _on_kindle_ctl_state(self, ctl_status: dict[str, Any]) -> None:
+        self._schedule_ws_event({"type": "kindle_ctl", "ctl": ctl_status})
+
+    def _make_snapshot(self) -> dict[str, Any]:
+        snap = self.board.snapshot()
+        snap["kindleCtl"] = self.kindle_ctl.status()
+        return snap
 
     @staticmethod
     def _detect_lan_ip() -> str:
@@ -150,6 +213,9 @@ class SlateServer:
         self.board.dirty = False
 
     async def start(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self.shutdown_event = asyncio.Event()
+        self._last_active_ts = time.monotonic()
         self._tcp_server = await asyncio.start_server(
             self._handle_device_tcp, self.tcp_host, self.tcp_port
         )
@@ -158,6 +224,7 @@ class SlateServer:
         )
         self.tcp_port = self._tcp_server.sockets[0].getsockname()[1]
         self.http_port = self._http_server.sockets[0].getsockname()[1]
+        self.kindle_ctl.tcp_port = self.tcp_port
         self._log(f"Slate TCP receiver listening on {self.tcp_host}:{self.tcp_port}")
         self._log(f"Slate Presenter Studio:  http://{self.http_host}:{self.http_port}/")
         self._log(f"Slate Audience Stage:    http://{self.http_host}:{self.http_port}/stage")
@@ -172,7 +239,30 @@ class SlateServer:
                     urls.add(str(ly["src"]))
         return urls
 
+    async def _close_asyncio_server(self, srv: asyncio.AbstractServer | None) -> None:
+        if srv is None:
+            return
+        srv.close()
+        if hasattr(srv, "close_clients"):
+            try:
+                srv.close_clients()
+            except Exception:
+                pass
+        try:
+            await asyncio.wait_for(srv.wait_closed(), timeout=1.5)
+        except asyncio.TimeoutError:
+            if hasattr(srv, "abort_clients"):
+                try:
+                    srv.abort_clients()
+                except Exception:
+                    pass
+
     async def stop(self) -> None:
+        if self.kindle_ctl.is_busy():
+            try:
+                await asyncio.wait_for(self.kindle_ctl.disconnect(stop_kindle=True), timeout=4.0)
+            except (asyncio.TimeoutError, Exception):
+                pass
         if self._save_task is not None:
             self._save_task.cancel()
         if self.board.dirty:
@@ -182,14 +272,14 @@ class SlateServer:
         for client in list(self.ws_clients):
             await client.close()
         self.ws_clients.clear()
+        self._log_subscribers.clear()
         if self._active_device_writer is not None:
-            self._active_device_writer.close()
-        if self._tcp_server is not None:
-            self._tcp_server.close()
-            await self._tcp_server.wait_closed()
-        if self._http_server is not None:
-            self._http_server.close()
-            await self._http_server.wait_closed()
+            try:
+                self._active_device_writer.close()
+            except Exception:
+                pass
+        await self._close_asyncio_server(self._tcp_server)
+        await self._close_asyncio_server(self._http_server)
 
     async def broadcast(self, events: list[dict[str, Any]]) -> None:
         if self.board.dirty:
@@ -242,6 +332,7 @@ class SlateServer:
                 f"{'shadow' if shadow else 'standalone'}, {'color' if color_panel else 'bw'}) from {peer}"
             )
             ev = self.board.set_device_connected(name, width, height, max_p, shadow, color=color_panel)
+            self.kindle_ctl.mark_device_connected(True)
             out_events = [ev]
             # In native standalone mode the Kindle already rotates its own canvas and sends
             # coordinates in screen orientation; clear any stale manual browser rotation so
@@ -357,7 +448,10 @@ class SlateServer:
                         break
                     idx_raw = await reader.readexactly(cnt * 2)
                     indices = list(struct.unpack(f"<{cnt}H", idx_raw)) if cnt else []
+                    prev_aspect = self.board.page.aspect
                     await self.broadcast(self.board.edit_strokes(int(op), int(arg), indices))
+                    if not shadow and self.board.page.aspect != prev_aspect:
+                        await self._sync_page_to_device()
                 elif msg_type == MSG_CTRL_PING:
                     pass
                 else:
@@ -368,7 +462,9 @@ class SlateServer:
         finally:
             if self._active_device_writer is writer:
                 self._active_device_writer = None
+                self._last_active_ts = time.monotonic()
                 self._log(f"Device disconnected ({peer})")
+                self.kindle_ctl.mark_device_connected(False)
                 await self.broadcast(self.board.set_device_disconnected())
             try:
                 writer.close()
@@ -415,14 +511,24 @@ class SlateServer:
                 return
 
             body = b""
-            content_len = int(headers.get("content-length", "0") or "0")
+            try:
+                content_len = int(headers.get("content-length", "0") or "0")
+            except ValueError:
+                await self._send_json(writer, 400, {"error": "Invalid Content-Length"})
+                return
+            if content_len < 0:
+                await self._send_json(writer, 400, {"error": "Invalid Content-Length"})
+                return
             if content_len > MAX_UPLOAD_BYTES:
                 await self._send_json(writer, 413, {"error": "Payload too large"})
                 return
             if content_len > 0:
                 body = await asyncio.wait_for(reader.readexactly(content_len), timeout=30.0)
 
-            await self._route_http(writer, method, path, query, headers, body)
+            try:
+                await self._route_http(writer, method, path, query, headers, body)
+            except (ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
+                await self._send_json(writer, 400, {"error": "Invalid request payload"})
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, OSError):
             pass
         finally:
@@ -456,9 +562,77 @@ class SlateServer:
                     "device": self.board.device,
                     "viewers": len(self.ws_clients),
                     "pages": len(self.board.pages),
+                    "pid": self.kindle_ctl.status()["pid"],
+                    "kindleCtl": self.kindle_ctl.status(),
                 },
                 head_only=head_only,
             )
+            return
+
+        # REST API: Cross-platform Kindle Control, Logs & Clean Shutdown
+        if path == "/api/kindle/status" and method == "GET":
+            await self._send_json(writer, 200, self.kindle_ctl.status())
+            return
+
+        if path == "/api/kindle/discover" and method == "POST":
+            devices = await self.kindle_ctl.discover()
+            await self._send_json(writer, 200, {"ok": True, "devices": devices, "status": self.kindle_ctl.status()})
+            return
+
+        if path == "/api/kindle/config" and method == "POST":
+            payload = json.loads(body.decode("utf-8")) if body else {}
+            st = self.kindle_ctl.save_config(
+                host=payload.get("host"),
+                mode=payload.get("mode"),
+                name=payload.get("name"),
+                shadow=payload.get("shadow"),
+            )
+            await self._send_json(writer, 200, {"ok": True, "status": st})
+            return
+
+        if path == "/api/kindle/connect" and method == "POST":
+            if body:
+                try:
+                    payload = json.loads(body.decode("utf-8"))
+                    if isinstance(payload, dict) and any(k in payload for k in ("host", "mode", "name", "shadow")):
+                        self.kindle_ctl.save_config(
+                            host=payload.get("host"),
+                            mode=payload.get("mode"),
+                            name=payload.get("name"),
+                            shadow=payload.get("shadow"),
+                        )
+                except json.JSONDecodeError:
+                    pass
+            st = await self.kindle_ctl.connect()
+            await self._send_json(writer, 200, {"ok": True, "status": st})
+            return
+
+        if path == "/api/kindle/disconnect" and method == "POST":
+            st = await self.kindle_ctl.disconnect(stop_kindle=True)
+            await self._send_json(writer, 200, {"ok": True, "status": st})
+            return
+
+        if path == "/api/kindle/update" and method == "POST":
+            res = await self.kindle_ctl.update_slate()
+            await self._send_json(writer, 200, res)
+            return
+
+        if path == "/api/logs" and method == "GET":
+            await self._send_json(
+                writer,
+                200,
+                {
+                    "path": str(self.logger.log_path or ""),
+                    "lines": self.logger.recent(300),
+                },
+            )
+            return
+
+        if path == "/api/shutdown" and method == "POST":
+            self._log("Shutdown requested from Studio UI.")
+            await self._send_json(writer, 200, {"ok": True})
+            if self.shutdown_event is not None:
+                self.shutdown_event.set()
             return
 
         # REST API: Sessions
@@ -562,12 +736,15 @@ class SlateServer:
                     return None
             p_from = _opt_int("from")
             p_to = _opt_int("to")
+            skip_blank_raw = (query.get("skip_blank") or [""])[0].strip().lower()
+            skip_blank = skip_blank_raw in ("1", "true", "yes")
             pdf_bytes = export_board_to_pdf(
                 self.board,
                 store=self.store,
                 theme_override=theme_override,
                 page_start=p_from,
                 page_end=p_to,
+                skip_blank=skip_blank,
             )
             safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "-", self.board.title).strip("-") or "slate-lecture"
             range_tag = ""
@@ -608,8 +785,12 @@ class SlateServer:
                 return
             asset_name = self.store.save_asset(body, ext)
             url = f"/api/assets/{asset_name}"
+            prev_aspect = self.board.page.aspect
             await self.broadcast(self.board.set_page_backdrop(url))
-            await self._sync_backdrop_to_device()
+            if self.board.page.aspect != prev_aspect:
+                await self._sync_page_to_device()
+            else:
+                await self._sync_backdrop_to_device()
             await self._send_json(writer, 200, {"ok": True, "url": url})
             return
 
@@ -750,15 +931,41 @@ class SlateServer:
 
         client = WSClient(reader, writer)
         self.ws_clients.add(client)
+        self._ws_ever_connected = True
+        self._last_active_ts = time.monotonic()
         try:
-            await client.send_text(json.dumps(self.board.snapshot(), separators=(",", ":")))
+            await client.send_text(json.dumps(self._make_snapshot(), separators=(",", ":")))
+            # Periodically ping idle clients so dead/suspended browser tabs never wedge ws_clients
+            ping_task: asyncio.Task[None] | None = None
+
+            async def _ws_ping_loop() -> None:
+                while not client.closed:
+                    await asyncio.sleep(15.0)
+                    if client.closed:
+                        return
+                    if time.monotonic() - client.last_rx_ts > 35.0:
+                        await client.close()
+                        return
+                    ok = await client.send_ping()
+                    if not ok:
+                        await client.close()
+                        return
+
+            ping_task = asyncio.create_task(_ws_ping_loop())
             while not client.closed:
                 msg = await client.recv_message()
                 if msg is None:
                     break
-                await self._handle_ws_command(msg)
+                try:
+                    await self._handle_ws_command(msg, client=client)
+                except (ValueError, TypeError, KeyError):
+                    pass
         finally:
+            if "ping_task" in locals() and ping_task is not None:
+                ping_task.cancel()
             self.ws_clients.discard(client)
+            self._log_subscribers.discard(client)
+            self._last_active_ts = time.monotonic()
             await client.close()
 
     async def _send_to_device(self, frame: bytes) -> None:
@@ -772,6 +979,8 @@ class SlateServer:
             pass
 
     async def _sync_backdrop_to_device(self) -> None:
+        self._backdrop_sync_gen += 1
+        gen = self._backdrop_sync_gen
         if self._active_device_writer is None or self.board.device.get("shadow"):
             return
         url = self.board.page.backdrop
@@ -844,6 +1053,9 @@ class SlateServer:
             if len(self._backdrop_cache) >= 24:
                 self._backdrop_cache.pop(next(iter(self._backdrop_cache)))
             self._backdrop_cache[sig] = frame
+        # Bail out if another page switch / backdrop sync superseded this executor task!
+        if gen != self._backdrop_sync_gen or self._active_device_writer is None:
+            return
         self._last_synced_backdrop = sig
         await self._send_to_device(frame)
 
@@ -910,12 +1122,18 @@ class SlateServer:
 
             thumb: tuple[int, int, int, bytes] | None = None
             if (has_backdrop or layer_specs) and self.store is not None:
+                pw, ph = cw, ch
+                if p.aspect is not None and 0.35 <= p.aspect <= 3.0:
+                    if pw / ph > p.aspect:
+                        pw = max(120, int(round(ph * p.aspect)))
+                    else:
+                        ph = max(120, int(round(pw / p.aspect)))
                 sig = (
                     p.backdrop if has_backdrop else None,
                     layer_specs,
                     want_color,
-                    cw if layer_specs else 0,
-                    ch if layer_specs else 0,
+                    pw if layer_specs else 0,
+                    ph if layer_specs else 0,
                 )
                 thumb = self._thumb_cache.get(sig)
                 if thumb is None:
@@ -935,8 +1153,8 @@ class SlateServer:
                             encode_page_composite_for_kindle,
                             b_bytes,
                             l_payloads,
-                            cw,
-                            ch,
+                            pw,
+                            ph,
                             want_color,
                             240,
                             300,
@@ -965,7 +1183,7 @@ class SlateServer:
         )
         await self._send_to_device(frame)
 
-    async def _handle_ws_command(self, raw: str) -> None:
+    async def _handle_ws_command(self, raw: str, *, client: WSClient | None = None) -> None:
         try:
             cmd = json.loads(raw)
         except json.JSONDecodeError:
@@ -973,6 +1191,13 @@ class SlateServer:
         if not isinstance(cmd, dict):
             return
         kind = cmd.get("type")
+        if kind == "subscribe_logs":
+            if client is not None:
+                if cmd.get("enabled"):
+                    self._log_subscribers.add(client)
+                else:
+                    self._log_subscribers.discard(client)
+            return
         if kind == "set_tool":
             ev = self.board.set_tool(
                 tool=cmd.get("tool"),
@@ -1029,8 +1254,12 @@ class SlateServer:
                 await self.broadcast(events)
                 await self._sync_page_to_device()
         elif kind == "clear_backdrop":
+            prev_aspect = self.board.page.aspect
             await self.broadcast(self.board.set_page_backdrop(None))
-            await self._sync_backdrop_to_device()
+            if self.board.page.aspect != prev_aspect:
+                await self._sync_page_to_device()
+            else:
+                await self._sync_backdrop_to_device()
         elif kind == "pin_page":
             idx = cmd.get("index")
             await self.broadcast(self.board.pin_page(None if idx is None else int(idx)))
@@ -1050,16 +1279,24 @@ class SlateServer:
                 await self.broadcast(events)
                 await self._sync_page_to_device()
         elif kind == "add_layer":
+            prev_aspect = self.board.page.aspect
             await self.broadcast(self.board.add_layer(cmd.get("layer") or {}))
-            await self._sync_backdrop_to_device()
+            if self.board.page.aspect != prev_aspect:
+                await self._sync_page_to_device()
+            else:
+                await self._sync_backdrop_to_device()
         elif kind == "update_layer":
             lid = int(cmd.get("id", -1))
             await self.broadcast(self.board.update_layer(lid, cmd.get("patch") or {}))
             await self._sync_backdrop_to_device()
         elif kind == "delete_layer":
             lid = int(cmd.get("id", -1))
+            prev_aspect = self.board.page.aspect
             await self.broadcast(self.board.delete_layer(lid))
-            await self._sync_backdrop_to_device()
+            if self.board.page.aspect != prev_aspect:
+                await self._sync_page_to_device()
+            else:
+                await self._sync_backdrop_to_device()
         elif kind == "snap_stroke":
             sid = int(cmd.get("id", 0))
             pts = cmd.get("points") or []
@@ -1079,8 +1316,6 @@ class SlateServer:
             flags = 0
             if cmd.get("eraser"):
                 flags |= FLAG_ERASER
-            if cmd.get("laser"):
-                flags |= FLAG_BUTTON
             events = self.board.handle_pen(
                 mtype,
                 float(cmd.get("x", 0.0)),
@@ -1089,7 +1324,8 @@ class SlateServer:
                 flags,
                 int(time.monotonic() * 1000),
                 count_device_event=False,
+                force_laser=bool(cmd.get("laser")),
             )
             await self.broadcast(events)
-            if mtype == MSG_PEN_UP:
+            if mtype == MSG_PEN_UP and not cmd.get("laser") and self.board.tool != "laser":
                 await self._sync_page_to_device()

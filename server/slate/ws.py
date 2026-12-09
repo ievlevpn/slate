@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import struct
+import time
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -22,6 +23,7 @@ class WSClient:
         self.reader = reader
         self.writer = writer
         self.closed = False
+        self.last_rx_ts = time.monotonic()
         self._lock = asyncio.Lock()
 
     @staticmethod
@@ -72,6 +74,21 @@ class WSClient:
             except (ConnectionError, OSError):
                 self.closed = True
 
+    async def send_ping(self, payload: bytes = b"slate") -> bool:
+        if self.closed:
+            return False
+        frame = self.encode_frame(0x9, payload)
+        async with self._lock:
+            if self.closed:
+                return False
+            try:
+                self.writer.write(frame)
+                await self.writer.drain()
+                return True
+            except (ConnectionError, OSError):
+                self.closed = True
+                return False
+
     async def send_pong(self, payload: bytes) -> None:
         if self.closed:
             return
@@ -118,6 +135,7 @@ class WSClient:
             if opcode == 0x8:
                 self.closed = True
                 return None
+            self.last_rx_ts = time.monotonic()
             if opcode == 0x9:
                 await self.send_pong(payload)
                 continue

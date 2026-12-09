@@ -196,6 +196,7 @@ class BoardState:
         self._active_stroke_prev_aspect: float | None = None
         self.active_erasing: bool = False
         self._ignored_stroke: bool = False
+        self._hover_laser_active: bool = False
         self._erase_before_strokes: list[dict[str, Any]] | None = None
         self._erase_mutated: bool = False
         self._last_deleted_page: tuple[int, Page, int | None] | None = None
@@ -334,7 +335,7 @@ class BoardState:
             aspect_val: float | None = None
             if isinstance(raw_aspect, (int, float)) and 0.35 <= float(raw_aspect) <= 3.0:
                 aspect_val = round(float(raw_aspect), 4)
-            elif "aspect" not in raw_p and (strokes or layers):
+            elif "aspect" not in raw_p and (strokes or layers or raw_p.get("backdrop")):
                 # Legacy pages saved before per-page orientation were written in portrait
                 # on Kindle Scribe (~1860x2376 / 1986x2544 => 0.78). Preserve portrait so
                 # switching to landscape never stretches existing notes!
@@ -758,6 +759,7 @@ class BoardState:
         flags: int,
         t_ms: int,
         count_device_event: bool = True,
+        force_laser: bool = False,
     ) -> list[dict[str, Any]]:
         if count_device_event:
             self.device["events"] = int(self.device.get("events", 0)) + 1
@@ -767,32 +769,93 @@ class BoardState:
         pressure = round(max(0.0, min(1.0, pressure)), 4)
         is_eraser = bool(flags & FLAG_ERASER) or (self.tool == "eraser")
         is_button = bool(flags & FLAG_BUTTON)
-        is_laser_tool = (self.tool == "laser") and not is_eraser
+        is_laser_tool = (force_laser or self.tool == "laser") and not is_eraser
 
         if is_laser_tool:
-            if msg_type in (MSG_PEN_NEAR, MSG_PEN_DOWN, MSG_PEN_MOVE):
-                return [{"type": "hover", "x": x, "y": y, "eraser": False, "laser": True, "t": t_ms}]
+            if msg_type == MSG_PEN_NEAR:
+                out_l: list[dict[str, Any]] = []
+                if self._hover_laser_active:
+                    self._hover_laser_active = False
+                    out_l.append({"type": "laser_end"})
+                out_l.append(
+                    {"type": "hover", "x": x, "y": y, "eraser": False, "laser": True, "laserDraw": False, "t": t_ms}
+                )
+                return out_l
+            if msg_type == MSG_PEN_DOWN:
+                self._hover_laser_active = True
+                return [
+                    {
+                        "type": "hover",
+                        "x": x,
+                        "y": y,
+                        "eraser": False,
+                        "laser": True,
+                        "laserDraw": True,
+                        "laserPhase": "start",
+                        "t": t_ms,
+                    }
+                ]
+            if msg_type == MSG_PEN_MOVE:
+                phase = "move" if self._hover_laser_active else "start"
+                self._hover_laser_active = True
+                return [
+                    {
+                        "type": "hover",
+                        "x": x,
+                        "y": y,
+                        "eraser": False,
+                        "laser": True,
+                        "laserDraw": True,
+                        "laserPhase": phase,
+                        "t": t_ms,
+                    }
+                ]
+            if msg_type == MSG_PEN_UP:
+                self._hover_laser_active = False
+                return [{"type": "laser_end"}]
             if msg_type == MSG_PEN_LEAVE:
-                return [{"type": "hover_leave"}]
+                self._hover_laser_active = False
+                return [{"type": "laser_end"}, {"type": "hover_leave"}]
             return []
 
         if msg_type == MSG_PEN_NEAR:
             if count_device_event and self._in_crop_margin(x, y) and not is_button:
-                return [{"type": "hover_leave"}]
-            return [
-                {
-                    "type": "hover",
-                    "x": x,
-                    "y": y,
-                    "eraser": is_eraser,
-                    "laser": is_button and not is_eraser,
-                    "t": t_ms,
-                }
-            ]
+                out_n: list[dict[str, Any]] = []
+                if self._hover_laser_active:
+                    self._hover_laser_active = False
+                    out_n.append({"type": "laser_end"})
+                out_n.append({"type": "hover_leave"})
+                return out_n
+            laser_now = is_button and not is_eraser
+            out_n = []
+            if laser_now:
+                phase = "move" if self._hover_laser_active else "start"
+                self._hover_laser_active = True
+                out_n.append(
+                    {
+                        "type": "hover",
+                        "x": x,
+                        "y": y,
+                        "eraser": False,
+                        "laser": True,
+                        "laserDraw": True,
+                        "laserPhase": phase,
+                        "t": t_ms,
+                    }
+                )
+            else:
+                if self._hover_laser_active:
+                    self._hover_laser_active = False
+                    out_n.append({"type": "laser_end"})
+                out_n.append({"type": "hover", "x": x, "y": y, "eraser": is_eraser, "laser": False, "t": t_ms})
+            return out_n
 
         if msg_type == MSG_PEN_LEAVE:
             self._ignored_stroke = False
             out: list[dict[str, Any]] = []
+            if self._hover_laser_active:
+                self._hover_laser_active = False
+                out.append({"type": "laser_end"})
             if self.active_stroke is not None:
                 out.extend(self._finish_stroke())
             if self.active_erasing:
@@ -959,7 +1022,9 @@ class BoardState:
         if not self.page.backdrop and not self.page.layers:
             self.page.aspect = None
         self._touch()
-        return [self._page_event()]
+        ev = self._page_event()
+        ev["reason"] = "clear"
+        return [ev]
 
     def switch_page(self, target_index: int) -> list[dict[str, Any]]:
         if self.active_stroke is not None:
@@ -996,6 +1061,10 @@ class BoardState:
         return [self._page_event(slide_dir=1)]
 
     def duplicate_page(self, index: int | None = None) -> list[dict[str, Any]]:
+        if self.active_stroke is not None:
+            self._finish_stroke()
+        if self.active_erasing:
+            self._finish_erase()
         idx = self.current_index if index is None else max(0, min(len(self.pages) - 1, index))
         src = self.pages[idx]
         cloned_strokes = []
@@ -1027,6 +1096,10 @@ class BoardState:
         return [self._page_event(slide_dir=1)]
 
     def delete_page(self, index: int | None = None) -> list[dict[str, Any]]:
+        if self.active_stroke is not None:
+            self._finish_stroke()
+        if self.active_erasing:
+            self._finish_erase()
         if len(self.pages) <= 1:
             return self.clear_page()
         idx = self.current_index if index is None else max(0, min(len(self.pages) - 1, index))
@@ -1038,11 +1111,17 @@ class BoardState:
                 self.pinned_page_index = None
             elif self.pinned_page_index > idx:
                 self.pinned_page_index -= 1
-        self.current_index = min(self.current_index, len(self.pages) - 1)
+        if idx < self.current_index:
+            self.current_index -= 1
+        self.current_index = max(0, min(self.current_index, len(self.pages) - 1))
         self._touch()
         return [self._page_event()]
 
     def undo_delete_page(self) -> list[dict[str, Any]]:
+        if self.active_stroke is not None:
+            self._finish_stroke()
+        if self.active_erasing:
+            self._finish_erase()
         if self._last_deleted_page is None:
             return []
         idx, page_obj, old_pin = self._last_deleted_page
@@ -1058,6 +1137,10 @@ class BoardState:
         return [self._page_event()]
 
     def reorder_page(self, from_index: int, to_index: int) -> list[dict[str, Any]]:
+        if self.active_stroke is not None:
+            self._finish_stroke()
+        if self.active_erasing:
+            self._finish_erase()
         n = len(self.pages)
         if n <= 1:
             return []
@@ -1170,6 +1253,8 @@ class BoardState:
         self.page.layers = [ly for ly in self.page.layers if int(ly.get("id", -1)) != layer_id]
         if len(self.page.layers) == before:
             return []
+        if not self.page.strokes and not self.page.backdrop and not self.page.layers:
+            self.page.aspect = None
         self._touch()
         return [self._page_event()]
 
@@ -1188,18 +1273,25 @@ class BoardState:
             return []
         if self.active_stroke is not None:
             self._finish_stroke()
+        if self.active_erasing:
+            self._finish_erase()
         # If current page is completely blank, reuse it for slide 1
         start_idx = self.current_index
-        if not self.page.strokes and self.page.backdrop is None:
+        slide_aspect = self.current_device_aspect()
+        if not self.page.strokes and self.page.backdrop is None and not self.page.layers:
             self.page.backdrop = asset_urls[0]
+            if self.page.aspect is None:
+                self.page.aspect = slide_aspect
             insert_pos = start_idx + 1
             rest = asset_urls[1:]
         else:
             insert_pos = start_idx + 1
             rest = asset_urls
             self.current_index = insert_pos
+        if rest and self.pinned_page_index is not None and self.pinned_page_index >= insert_pos:
+            self.pinned_page_index += len(rest)
         for url in rest:
-            self.pages.insert(insert_pos, self._make_page(backdrop=url))
+            self.pages.insert(insert_pos, self._make_page(backdrop=url, aspect=slide_aspect))
             insert_pos += 1
         self._touch()
         return [self._page_event(slide_dir=1)]

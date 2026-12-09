@@ -9,46 +9,102 @@ import {
   renderPageBackground,
 } from "./ink_engine.js";
 
+function fmtSvg(v) {
+  const s = v.toFixed(1);
+  if (s === "-0.0") return "0";
+  return s.endsWith(".0") ? s.slice(0, -2) : s;
+}
+
+function simplifyPts2D(pts, eps) {
+  const n = pts.length;
+  if (n <= 2) return pts;
+  const eps2 = eps * eps;
+  const keep = new Uint8Array(n);
+  keep[0] = 1;
+  keep[n - 1] = 1;
+  const stack = [[0, n - 1]];
+  while (stack.length) {
+    const [a, b] = stack.pop();
+    if (b - a <= 1) continue;
+    const ax = pts[a][0], ay = pts[a][1];
+    const dx = pts[b][0] - ax, dy = pts[b][1] - ay;
+    const l2 = dx * dx + dy * dy;
+    let maxD2 = -1, idx = -1;
+    for (let i = a + 1; i < b; i++) {
+      const px = pts[i][0], py = pts[i][1];
+      let d2;
+      if (l2 === 0) {
+        d2 = (px - ax) * (px - ax) + (py - ay) * (py - ay);
+      } else {
+        let t = ((px - ax) * dx + (py - ay) * dy) / l2;
+        if (t < 0) t = 0;
+        else if (t > 1) t = 1;
+        const qx = ax + t * dx, qy = ay + t * dy;
+        d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy);
+      }
+      if (d2 > maxD2) {
+        maxD2 = d2;
+        idx = i;
+      }
+    }
+    if (maxD2 > eps2) {
+      keep[idx] = 1;
+      stack.push([a, idx], [idx, b]);
+    }
+  }
+  const out = [];
+  for (let i = 0; i < n; i++) if (keep[i]) out.push(pts[i]);
+  return out;
+}
+
 function strokeToSvgElement(stroke, rotation, w, h, themeName) {
   const pts = stroke.points || [];
   if (!pts.length) return "";
   const theme = getTheme(themeName);
   const col = theme.palette[(stroke.color || 0) % theme.palette.length];
-  const op = stroke.tool === "highlighter" ? ` opacity="${theme.hiAlpha}"` : "";
+  const op =
+    stroke.tool === "highlighter"
+      ? ` opacity="${theme.hiAlpha}"`
+      : stroke.tool === "pencil"
+        ? ` opacity="0.82"`
+        : "";
   const minDim = Math.min(w, h);
+  const eps = Math.max(0.22, minDim / 3600);
 
   if (pts.length === 1) {
     const [x, y] = normToBoard(pts[0][0], pts[0][1], rotation, w, h);
-    const r = baseStrokeRadius(stroke, pts[0][2], minDim).toFixed(2);
-    return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r}" fill="${col}"${op}/>`;
+    const r = fmtSvg(baseStrokeRadius(stroke, pts[0][2], minDim));
+    return `<circle cx="${fmtSvg(x)}" cy="${fmtSvg(y)}" r="${r}" fill="${col}"${op}/>`;
   }
 
   if (stroke.tool === "highlighter" || stroke.snapped) {
-    const sw = (baseStrokeRadius(stroke, 0.65, minDim) * 2).toFixed(2);
-    const [x0, y0] = normToBoard(pts[0][0], pts[0][1], rotation, w, h);
-    let d = `M ${x0.toFixed(1)} ${y0.toFixed(1)}`;
-    for (let i = 1; i < pts.length; i++) {
-      const [xi, yi] = normToBoard(pts[i][0], pts[i][1], rotation, w, h);
-      d += ` L ${xi.toFixed(1)} ${yi.toFixed(1)}`;
+    const sw = fmtSvg(baseStrokeRadius(stroke, 0.65, minDim) * 2);
+    const mapped = pts.map(([nx, ny]) => normToBoard(nx, ny, rotation, w, h));
+    const simp = simplifyPts2D(mapped, eps);
+    let d = `M${fmtSvg(simp[0][0])} ${fmtSvg(simp[0][1])}`;
+    for (let i = 1; i < simp.length; i++) {
+      d += `L${fmtSvg(simp[i][0])} ${fmtSvg(simp[i][1])}`;
     }
     return `<path d="${d}" fill="none" stroke="${col}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round"${op}/>`;
   }
 
-  // Filled pressure-variable vector ribbon
+  // Filled pressure-variable vector ribbon (sub-pixel simplified contour)
   const ribbon = buildStrokeRibbon(stroke, rotation, w, h);
   if (!ribbon) return "";
   const { clean, left, right, radii } = ribbon;
-  let d = `M ${left[0][0].toFixed(1)} ${left[0][1].toFixed(1)}`;
-  for (let i = 1; i < left.length; i++) {
-    d += ` L ${left[i][0].toFixed(1)} ${left[i][1].toFixed(1)}`;
+  const sLeft = simplifyPts2D(left, eps);
+  const sRight = simplifyPts2D(right, eps);
+  let d = `M${fmtSvg(sLeft[0][0])} ${fmtSvg(sLeft[0][1])}`;
+  for (let i = 1; i < sLeft.length; i++) {
+    d += `L${fmtSvg(sLeft[i][0])} ${fmtSvg(sLeft[i][1])}`;
   }
-  for (let i = right.length - 1; i >= 0; i--) {
-    d += ` L ${right[i][0].toFixed(1)} ${right[i][1].toFixed(1)}`;
+  for (let i = sRight.length - 1; i >= 0; i--) {
+    d += `L${fmtSvg(sRight[i][0])} ${fmtSvg(sRight[i][1])}`;
   }
-  d += " Z";
-  const c0 = `<circle cx="${clean[0][0].toFixed(1)}" cy="${clean[0][1].toFixed(1)}" r="${radii[0].toFixed(2)}" fill="${col}"/>`;
-  const cN = `<circle cx="${clean[clean.length - 1][0].toFixed(1)}" cy="${clean[clean.length - 1][1].toFixed(1)}" r="${radii[radii.length - 1].toFixed(2)}" fill="${col}"/>`;
-  return `<path d="${d}" fill="${col}"/>${c0}${cN}`;
+  d += "Z";
+  const c0 = `<circle cx="${fmtSvg(clean[0][0])}" cy="${fmtSvg(clean[0][1])}" r="${fmtSvg(radii[0])}" fill="${col}"${op}/>`;
+  const cN = `<circle cx="${fmtSvg(clean[clean.length - 1][0])}" cy="${fmtSvg(clean[clean.length - 1][1])}" r="${fmtSvg(radii[radii.length - 1])}" fill="${col}"${op}/>`;
+  return `<path d="${d}" fill="${col}"${op}/>${c0}${cN}`;
 }
 
 export function buildPageSvg(page, w, h, view, backdropDataUrl = null) {
@@ -94,6 +150,26 @@ export function downloadCurrentPng(store, boardView) {
   a.click();
 }
 
+export async function copyCurrentPagePng(boardView) {
+  if (!navigator.clipboard || typeof ClipboardItem === "undefined") {
+    return { ok: false, error: "Clipboard image copy unavailable in this browser" };
+  }
+  const out = document.createElement("canvas");
+  out.width = boardView.live.bg.width;
+  out.height = boardView.live.bg.height;
+  const ctx = out.getContext("2d");
+  ctx.drawImage(boardView.live.bg, 0, 0);
+  ctx.drawImage(boardView.live.ink, 0, 0);
+  const blob = await new Promise((resolve) => out.toBlob(resolve, "image/png"));
+  if (!blob) return { ok: false, error: "Failed to render page PNG" };
+  try {
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err?.message || "Clipboard permission denied" };
+  }
+}
+
 async function loadImage(url) {
   return new Promise((resolve) => {
     if (!url) return resolve(null);
@@ -120,11 +196,13 @@ export async function exportDeckPdf(store) {
   }
 
   const pageImgs = [];
+  let landCount = 0;
   for (const page of store.pages) {
     const rawAspect = (typeof page.aspect === "number" && page.aspect >= 0.35 && page.aspect <= 3.0)
       ? page.aspect
       : defaultAspect;
     const aspect = (view.rotation % 2 === 1) ? (1 / rawAspect) : rawAspect;
+    if (aspect >= 1.0) landCount += 1;
     const pageW = aspect >= 1.0 ? 1400 : Math.round(1400 * aspect);
     const pageH = aspect >= 1.0 ? Math.round(1400 / aspect) : 1400;
     const c = document.createElement("canvas");
@@ -132,7 +210,20 @@ export async function exportDeckPdf(store) {
     c.height = pageH;
     const ctx = c.getContext("2d");
     const backdrop = await loadImage(page.backdrop);
-    renderPageBackground(ctx, pageW, pageH, view.theme, view.template, backdrop);
+    renderPageBackground(ctx, pageW, pageH, view.theme, view.template, backdrop, !!view.chalkifySlides);
+    for (const ly of (page.layers || [])) {
+      if (!ly.src) continue;
+      const img = await loadImage(ly.src);
+      if (!img || !img.naturalWidth) continue;
+      const bx = (ly.x || 0) * pageW;
+      const by = (ly.y || 0) * pageH;
+      const bw = (ly.w || 0.35) * pageW;
+      const bh = (ly.h || 0.2) * pageH;
+      const sc = Math.min(bw / img.naturalWidth, bh / img.naturalHeight);
+      const dw = img.naturalWidth * sc;
+      const dh = img.naturalHeight * sc;
+      ctx.drawImage(img, bx + (bw - dw) * 0.5, by + (bh - dh) * 0.5, dw, dh);
+    }
     const pageStrokes = page.strokes || [];
     for (const s of pageStrokes) {
       if (s.tool === "highlighter") drawStroke(ctx, s, view.rotation || 0, pageW, pageH, view.theme);
@@ -142,6 +233,7 @@ export async function exportDeckPdf(store) {
     }
     pageImgs.push(c.toDataURL("image/png"));
   }
+  const landscape = landCount >= pageImgs.length / 2;
 
   const title = (store.session?.title || "Slate Lecture").replace(/[<>]/g, "");
   const sheets = pageImgs

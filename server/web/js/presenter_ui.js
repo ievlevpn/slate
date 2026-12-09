@@ -1,7 +1,7 @@
 // Presenter Studio UI controller: toolbar, thumbnails, sessions, settings, slides & shortcuts.
 
 import { BoardView } from "./board_view.js";
-import { downloadCurrentPng, downloadCurrentSvg } from "./exporter.js";
+import { copyCurrentPagePng, downloadCurrentPng, downloadCurrentSvg } from "./exporter.js";
 import {
   drawStroke,
   getTheme,
@@ -42,16 +42,26 @@ function showToast(msg, actionLabel = "", onAction = null) {
 }
 
 let editingLayer = null;
+const zoomPill = document.getElementById("zoom-pill");
+const zoomPillLabel = document.getElementById("zoom-pill-label");
 const board = new BoardView(store, {
   isStage: false,
   onToast: showToast,
   onEditLayer: (ly) => {
     if (ly && ly.kind === "latex") openLatexModal(ly.tex || "", ly);
   },
+  onZoomChange: (z) => {
+    if (!zoomPill || !zoomPillLabel) return;
+    const zoomed = z > 1.01;
+    zoomPill.classList.toggle("hidden", !zoomed);
+    if (zoomed) zoomPillLabel.textContent = `${Math.round(z * 100)}%`;
+  },
 });
+zoomPill?.addEventListener("click", () => board.resetZoom());
 
 // DOM elements
 const sessionTitleEl = document.getElementById("session-title");
+const sessionTitleInput = document.getElementById("session-title-input");
 const statusDot = document.getElementById("status-dot");
 const statusTitle = document.getElementById("status-title");
 const statusMeta = document.getElementById("status-meta");
@@ -73,16 +83,24 @@ const latexInput = document.getElementById("latex-input");
 const latexPreview = document.getElementById("latex-preview");
 const pdfFromInput = document.getElementById("pdf-from");
 const pdfToInput = document.getElementById("pdf-to");
+const chkPdfSkipBlank = document.getElementById("chk-pdf-skip-blank");
 const sessionsDrawer = document.getElementById("sessions-drawer");
 const sessionsList = document.getElementById("sessions-list");
 const settingsPop = document.getElementById("settings-popover");
 const exportPop = document.getElementById("export-popover");
+const kindlePop = document.getElementById("kindle-popover");
+const statusPillBtn = document.getElementById("status-pill");
+const stoppedOverlay = document.getElementById("stopped-overlay");
 const shortcutsModal = document.getElementById("shortcuts-modal");
 const dropOverlay = document.getElementById("drop-overlay");
 const fileInput = document.getElementById("file-input");
 const welcomeCard = document.getElementById("welcome-card");
 const welcomeCmdEl = document.getElementById("welcome-cmd");
+const welcomeDiscoveredEl = document.getElementById("welcome-discovered");
+const btnWelcomeScan = document.getElementById("btn-welcome-scan");
+const btnWelcomeDismiss = document.getElementById("btn-welcome-dismiss");
 const btnCopyCmd = document.getElementById("btn-copy-cmd");
+let welcomeDismissed = false;
 
 fetch("/health").then(r => r.json()).then(h => {
   if (h && h.serverAddr && welcomeCmdEl) {
@@ -102,8 +120,8 @@ if (btnCopyCmd) {
 }
 
 function closePopovers(except = null) {
-  for (const el of [settingsPop, exportPop]) {
-    if (el !== except) el.classList.add("closed");
+  for (const el of [settingsPop, exportPop, kindlePop]) {
+    if (el && el !== except) el.classList.add("closed");
   }
 }
 
@@ -126,9 +144,35 @@ let _thumbRepaintTimer = null;
 
 function updateWelcomeVisibility() {
   if (!welcomeCard) return;
-  const emptyBoard = store.pageCount <= 1 && (!store.page?.strokes || store.page.strokes.length === 0) && !store.page?.backdrop && !store.activeStroke;
-  welcomeCard.classList.toggle("hidden", store.device.connected || !emptyBoard);
+  const emptyBoard =
+    store.pageCount <= 1 &&
+    (!store.page?.strokes || store.page.strokes.length === 0) &&
+    !store.page?.backdrop &&
+    (!store.page?.layers || store.page.layers.length === 0) &&
+    !store.activeStroke;
+  const hide = welcomeDismissed || store.device.connected || !emptyBoard;
+  welcomeCard.classList.toggle("hidden", hide);
 }
+
+btnWelcomeDismiss?.addEventListener("click", () => {
+  welcomeDismissed = true;
+  updateWelcomeVisibility();
+  showToast("Ready to draw — click the Scribe pill top-left anytime to connect");
+});
+
+btnWelcomeScan?.addEventListener("click", async () => {
+  btnWelcomeScan.disabled = true;
+  btnWelcomeScan.textContent = "Scanning…";
+  try {
+    const res = await store.discoverKindle();
+    if (res.status) { store.kindleCtl = res.status; updateUI({ rebuildThumbs: false }); }
+    const n = (res.devices || []).length;
+    showToast(n ? `Found ${n} Scribe${n > 1 ? "s" : ""} — click to connect` : "No online Scribe found on USB or Tailscale");
+  } finally {
+    btnWelcomeScan.disabled = false;
+    btnWelcomeScan.textContent = "Scan USB / Tailscale";
+  }
+});
 
 function updateHistoryButtons() {
   btnUndo.disabled = !store.page?.canUndo;
@@ -155,8 +199,14 @@ function updateUI(opts = {}) {
 
   sessionTitleEl.textContent = store.session?.title || "Slate";
 
-  // Device status pill + battery telemetry
-  if (!store.wsOpen) {
+  // Device status pill + battery telemetry + KindleController live states
+  const ctl = store.kindleCtl;
+  if (store.shutdownByUser) {
+    statusDot.className = "dot offline";
+    statusTitle.textContent = "Slate Stopped";
+    statusMeta.textContent = "";
+    batteryBadge.classList.remove("visible");
+  } else if (!store.wsOpen) {
     statusDot.className = store.everConnected ? "dot offline" : "dot";
     statusTitle.textContent = store.everConnected ? "Reconnecting…" : "Connecting…";
     statusMeta.textContent = "";
@@ -172,12 +222,29 @@ function updateUI(opts = {}) {
     } else {
       batteryBadge.classList.remove("visible");
     }
+  } else if (ctl && ctl.state === "auth_required") {
+    statusDot.className = "dot";
+    statusTitle.textContent = "Approve SSH ↗";
+    statusMeta.textContent = "click to approve";
+    batteryBadge.classList.remove("visible");
+  } else if (ctl && (ctl.state === "checking" || ctl.state === "syncing" || ctl.state === "connecting")) {
+    statusDot.className = "dot";
+    statusTitle.textContent =
+      ctl.state === "syncing" ? "Syncing Scribe…" : ctl.state === "checking" ? "Checking Scribe…" : "Launching Scribe…";
+    statusMeta.textContent = "";
+    batteryBadge.classList.remove("visible");
+  } else if (ctl && ctl.state === "error") {
+    statusDot.className = "dot offline";
+    statusTitle.textContent = "Kindle Error";
+    statusMeta.textContent = "click for logs";
+    batteryBadge.classList.remove("visible");
   } else {
     statusDot.className = "dot";
-    statusTitle.textContent = "Waiting for Scribe";
+    statusTitle.textContent = "Connect Scribe";
     statusMeta.textContent = "mouse draw ready";
     batteryBadge.classList.remove("visible");
   }
+  updateKindlePopover();
 
   pageLabel.textContent = `${store.pageIndex + 1} / ${store.pageCount}`;
   if (pinPill) {
@@ -476,7 +543,12 @@ function renderThumbnails() {
       }
     });
 
-    const isLand = getThumbAspect(pg) > 1.0;
+    const getRawPageAspect = (pageObj) => {
+      return (pageObj && typeof pageObj.aspect === "number" && pageObj.aspect >= 0.35 && pageObj.aspect <= 3.0)
+        ? pageObj.aspect
+        : (Math.max(1, store.device.width || 1860) / Math.max(1, store.device.height || 2480));
+    };
+    const isLand = getRawPageAspect(pg) > 1.0;
     const oriBtn = document.createElement("button");
     oriBtn.className = "mini-btn";
     oriBtn.textContent = isLand ? "L" : "P";
@@ -563,10 +635,19 @@ async function refreshSessions() {
 }
 
 // Store subscriptions (avoid tearing down DOM/thumbnails on high-frequency stroke or telemetry events)
+let _lastDeviceAspect = 1860 / 2480;
 for (const ev of ["snapshot", "view", "page_state"]) {
   store.on(ev, () => updateUI({ rebuildThumbs: true }));
 }
-for (const ev of ["status", "device", "tool"]) {
+store.on("device", () => {
+  const dw = Math.max(1, store.device?.width || 1860);
+  const dh = Math.max(1, store.device?.height || 2480);
+  const a = dw / dh;
+  const aspectChanged = Math.abs(a - _lastDeviceAspect) > 0.01;
+  _lastDeviceAspect = a;
+  updateUI({ rebuildThumbs: aspectChanged });
+});
+for (const ev of ["status", "tool"]) {
   store.on(ev, () => updateUI({ rebuildThumbs: false }));
 }
 store.on("stroke_start", updateWelcomeVisibility);
@@ -638,6 +719,44 @@ document.getElementById("btn-pages").addEventListener("click", () => {
 });
 document.getElementById("btn-close-pages").addEventListener("click", () => pagesDrawer.classList.add("closed"));
 
+// Inline lecture rename right in the top-left title pill
+function startInlineRename() {
+  if (!sessionTitleEl || !sessionTitleInput || !store.session?.id) return;
+  sessionTitleInput.value = store.session.title || "";
+  sessionTitleEl.classList.add("hidden");
+  sessionTitleInput.classList.remove("hidden");
+  sessionTitleInput.focus();
+  sessionTitleInput.select();
+}
+async function finishInlineRename(commit) {
+  if (!sessionTitleEl || !sessionTitleInput || sessionTitleInput.classList.contains("hidden")) return;
+  const nextTitle = sessionTitleInput.value.trim();
+  sessionTitleInput.classList.add("hidden");
+  sessionTitleEl.classList.remove("hidden");
+  if (commit && nextTitle && nextTitle !== store.session?.title && store.session?.id) {
+    store.session.title = nextTitle;
+    sessionTitleEl.textContent = nextTitle;
+    await store.renameSession(store.session.id, nextTitle);
+    showToast(`Renamed to "${nextTitle}"`);
+    if (!sessionsDrawer.classList.contains("closed")) refreshSessions();
+  }
+}
+sessionTitleEl?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  startInlineRename();
+});
+sessionTitleEl?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    startInlineRename();
+  }
+});
+sessionTitleInput?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); finishInlineRename(true); }
+  else if (e.key === "Escape") { e.preventDefault(); finishInlineRename(false); }
+});
+sessionTitleInput?.addEventListener("blur", () => finishInlineRename(true));
+
 document.getElementById("session-btn").addEventListener("click", () => {
   const opening = sessionsDrawer.classList.contains("closed");
   sessionsDrawer.classList.toggle("closed");
@@ -669,7 +788,12 @@ document.getElementById("btn-export").addEventListener("click", (e) => {
 });
 
 document.addEventListener("click", (e) => {
-  if (!settingsPop.contains(e.target) && !exportPop.contains(e.target)) {
+  if (
+    !settingsPop.contains(e.target) &&
+    !exportPop.contains(e.target) &&
+    !kindlePop?.contains(e.target) &&
+    !statusPillBtn?.contains(e.target)
+  ) {
     closePopovers();
   }
 });
@@ -712,14 +836,16 @@ for (const side of ["top", "bottom", "left", "right"]) {
   });
 }
 
-// Export actions (with optional Page Range)
-function downloadLecturePdf(themeOverride = "") {
+// Export actions (with optional Page Range & Skip Blank Pages)
+function downloadLecturePdf(themeOverride = "", opts = {}) {
   const qs = new URLSearchParams();
   if (themeOverride) qs.set("theme", themeOverride);
-  const fVal = pdfFromInput?.value?.trim();
-  const tVal = pdfToInput?.value?.trim();
+  const fVal = opts.from != null ? String(opts.from) : pdfFromInput?.value?.trim();
+  const tVal = opts.to != null ? String(opts.to) : pdfToInput?.value?.trim();
   if (fVal) qs.set("from", fVal);
   if (tVal) qs.set("to", tVal);
+  const skipBlank = opts.skipBlank !== undefined ? opts.skipBlank : !!chkPdfSkipBlank?.checked;
+  if (skipBlank) qs.set("skip_blank", "1");
   qs.set("t", String(Date.now()));
   const a = document.createElement("a");
   a.href = `/api/export/pdf?${qs.toString()}`;
@@ -728,6 +854,15 @@ function downloadLecturePdf(themeOverride = "") {
   a.click();
   a.remove();
 }
+async function doCopyCurrentPng() {
+  const res = await copyCurrentPagePng(board);
+  if (res.ok) showToast("Copied page image to clipboard");
+  else showToast(res.error || "Could not copy image");
+}
+document.getElementById("act-copy-png")?.addEventListener("click", async () => {
+  closePopovers();
+  await doCopyCurrentPng();
+});
 document.getElementById("act-export-png").addEventListener("click", () => {
   closePopovers();
   downloadCurrentPng(store, board);
@@ -747,6 +882,12 @@ document.getElementById("act-export-pdf-paper").addEventListener("click", () => 
   closePopovers();
   downloadLecturePdf("paper");
   showToast("Downloading print-friendly PDF…");
+});
+document.getElementById("act-export-pdf-current")?.addEventListener("click", () => {
+  closePopovers();
+  const p = store.pageIndex + 1;
+  downloadLecturePdf("", { from: p, to: p, skipBlank: false });
+  showToast(`Downloading Page ${p} PDF…`);
 });
 
 // Presentation mode (single-window hide chrome)
@@ -977,10 +1118,29 @@ window.addEventListener("keydown", (e) => {
     store.send({ type: e.shiftKey ? "redo" : "undo" });
     return;
   }
+  if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "c") {
+    e.preventDefault();
+    doCopyCurrentPng();
+    return;
+  }
+  if ((e.metaKey || e.ctrlKey) && e.key === "0") {
+    e.preventDefault();
+    board.resetZoom();
+    return;
+  }
   if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+  if (e.code === "Space") {
+    if (board.zoom > 1.001) {
+      e.preventDefault();
+      board.setSpacePan(true);
+    }
+    return;
+  }
 
   const k = e.key.toLowerCase();
   if (e.key === "?") shortcutsModal.classList.toggle("closed");
+  else if (k === "0") board.resetZoom();
   else if (k === "h") togglePresentation();
   else if (k === "d") store.send({ type: "set_view", view: { dualBoard: !store.view.dualBoard } });
   else if (k === "b") store.send({ type: "set_view", view: { theme: "slate" } });
@@ -1006,6 +1166,320 @@ window.addEventListener("keydown", (e) => {
 
 window.addEventListener("keyup", (e) => {
   if (e.key.toLowerCase() === "l") board.setLaserKey(false);
+  if (e.code === "Space") board.setSpacePan(false);
+});
+
+// ---- Kindle Control Center, Tailscale Auth Banner & Live Log Viewer ----
+const kcStateBadge = document.getElementById("kc-state-badge");
+const kcAuthBanner = document.getElementById("kc-auth-banner");
+const kcAuthLink = document.getElementById("kc-auth-link");
+const kcErrBanner = document.getElementById("kc-err-banner");
+const kcConnectBtn = document.getElementById("kc-connect-btn");
+const kcScanBtn = document.getElementById("kc-scan-btn");
+const kcDiscovered = document.getElementById("kc-discovered");
+const kcConfigDetails = document.getElementById("kc-config-details");
+const kcHostSummary = document.getElementById("kc-host-summary");
+const kcHostInput = document.getElementById("kc-host-input");
+const kcShadowChk = document.getElementById("kc-shadow-chk");
+const kcSaveBtn = document.getElementById("kc-save-btn");
+const kcLogsPanel = document.getElementById("kc-logs-panel");
+const kcLogPath = document.getElementById("kc-log-path");
+const kcLogOutput = document.getElementById("kc-log-output");
+const kcCopyLogsBtn = document.getElementById("kc-copy-logs-btn");
+const kcLogsBtn = document.getElementById("kc-logs-btn");
+const kcUpdateBtn = document.getElementById("kc-update-btn");
+const kcQuitBtn = document.getElementById("kc-quit-btn");
+const btnWelcomeConnect = document.getElementById("btn-welcome-connect");
+
+let kcSelectedMode = "lan";
+let kcLogsLoaded = false;
+let kcAutoPrompted = false;
+let kcLastSyncedCfgKey = "";
+const kcLogLines = [];
+
+function formatLogEntry(e) {
+  return `[${e.ts || ""}] [${e.source || "slate"}] ${e.msg || ""}`;
+}
+
+function renderLogs() {
+  if (!kcLogOutput) return;
+  kcLogOutput.textContent = kcLogLines.length ? kcLogLines.map(formatLogEntry).join("\n") : "(No logs yet)";
+  kcLogOutput.scrollTop = kcLogOutput.scrollHeight;
+}
+
+async function loadLogs() {
+  try {
+    const res = await store.fetchLogs();
+    if (res.path && kcLogPath) kcLogPath.textContent = res.path;
+    kcLogLines.length = 0;
+    for (const ln of (res.lines || [])) kcLogLines.push(ln);
+    kcLogsLoaded = true;
+    renderLogs();
+  } catch {}
+}
+
+function setKcModeUI(mode) {
+  kcSelectedMode = mode || "lan";
+  document.querySelectorAll("[data-kc-mode]").forEach(b => {
+    b.classList.toggle("active", b.dataset.kcMode === kcSelectedMode);
+  });
+}
+
+function updateKindlePopover() {
+  if (!kindlePop) return;
+  const ctl = store.kindleCtl;
+  const devConnected = !!store.device?.connected;
+  const state = devConnected ? "connected" : (ctl?.state || "idle");
+
+  const labelMap = {
+    idle: "Idle",
+    checking: "Checking…",
+    syncing: "Syncing…",
+    auth_required: "Auth Required",
+    connecting: "Launching…",
+    connected: "Connected",
+    error: "Error",
+  };
+  if (kcStateBadge) {
+    kcStateBadge.textContent = labelMap[state] || state;
+    kcStateBadge.className = "kc-badge " + (state === "connected" ? "live" : state === "error" ? "err" : state === "idle" ? "" : "busy");
+  }
+
+  const busy = state === "connected" || state === "connecting" || state === "checking" || state === "syncing" || state === "auth_required";
+  if (kcConnectBtn) {
+    kcConnectBtn.textContent = busy ? "Disconnect" : "Connect Scribe";
+  }
+
+  if (kcAuthBanner && kcAuthLink) {
+    const url = ctl?.authUrl || "";
+    kcAuthBanner.classList.toggle("hidden", !url);
+    if (url) kcAuthLink.href = url;
+  }
+
+  if (kcErrBanner) {
+    const err = (!devConnected && ctl?.error) ? ctl.error : "";
+    kcErrBanner.classList.toggle("hidden", !err);
+    kcErrBanner.textContent = err;
+  }
+
+  if (ctl) {
+    if (kcHostSummary) kcHostSummary.textContent = ctl.host ? `${ctl.host} · ${ctl.mode.toUpperCase()}` : "not set";
+    const cfgKey = `${ctl.host || ""}|${ctl.mode || "lan"}|${ctl.shadow ? "1" : "0"}`;
+    if (cfgKey !== kcLastSyncedCfgKey) {
+      kcLastSyncedCfgKey = cfgKey;
+      if (kcHostInput && document.activeElement !== kcHostInput) {
+        kcHostInput.value = ctl.host || "";
+      }
+      if (kcShadowChk && document.activeElement !== kcShadowChk) {
+        kcShadowChk.checked = !!ctl.shadow;
+      }
+      setKcModeUI(ctl.mode || "lan");
+    }
+    if (kcConfigDetails && !ctl.configured && !kindlePop.classList.contains("closed")) {
+      kcConfigDetails.open = true;
+    }
+    if (kcDiscovered) {
+      const devs = ctl.discovered || [];
+      kcDiscovered.classList.toggle("hidden", devs.length === 0);
+      kcDiscovered.innerHTML = "";
+      if (welcomeDiscoveredEl) {
+        welcomeDiscoveredEl.classList.toggle("hidden", devs.length === 0);
+        welcomeDiscoveredEl.innerHTML = "";
+      }
+      for (const d of devs) {
+        const makeChip = (autoConnect) => {
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "kc-dev-chip";
+          chip.textContent = d.label || d.host;
+          chip.title = autoConnect ? `Connect to ${d.host} (${d.mode})` : `Select ${d.host} (${d.mode})`;
+          chip.addEventListener("click", async () => {
+            if (kcHostInput) {
+              kcHostInput.value = d.host;
+              kcHostInput.dataset.synced = d.host;
+            }
+            setKcModeUI(d.mode || "lan");
+            await store.saveKindleConfig({ host: d.host, mode: d.mode || "lan", name: d.label.split(" (")[0] });
+            if (autoConnect) {
+              showToast(`Connecting to ${d.host}…`);
+              const res = await store.connectKindle({ host: d.host, mode: d.mode || "lan" });
+              if (res.status) { store.kindleCtl = res.status; updateUI({ rebuildThumbs: false }); }
+            } else {
+              showToast(`Selected ${d.host}`);
+            }
+          });
+          return chip;
+        };
+        kcDiscovered.appendChild(makeChip(false));
+        if (welcomeDiscoveredEl) welcomeDiscoveredEl.appendChild(makeChip(true));
+      }
+    }
+  }
+}
+
+function toggleKindlePopover(forceOpen = false) {
+  if (!kindlePop) return;
+  const open = forceOpen || kindlePop.classList.contains("closed");
+  closePopovers(open ? kindlePop : null);
+  kindlePop.classList.toggle("closed", !open);
+  if (open) {
+    updateKindlePopover();
+    if (store.kindleCtl && !store.kindleCtl.configured && !(store.kindleCtl.discovered || []).length) {
+      store.discoverKindle().catch(() => {});
+    }
+  }
+}
+
+statusPillBtn?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  toggleKindlePopover();
+});
+
+btnWelcomeConnect?.addEventListener("click", async (e) => {
+  e.stopPropagation();
+  if (store.kindleCtl?.configured) {
+    toggleKindlePopover(true);
+    await store.connectKindle();
+  } else {
+    toggleKindlePopover(true);
+    if (kcConfigDetails) kcConfigDetails.open = true;
+    await store.discoverKindle();
+  }
+});
+
+document.querySelectorAll("[data-kc-mode]").forEach(btn => {
+  btn.addEventListener("click", () => setKcModeUI(btn.dataset.kcMode));
+});
+
+kcSaveBtn?.addEventListener("click", async () => {
+  const host = (kcHostInput?.value || "").trim();
+  const res = await store.saveKindleConfig({
+    host,
+    mode: kcSelectedMode,
+    shadow: !!kcShadowChk?.checked,
+  });
+  if (res.status) {
+    store.kindleCtl = res.status;
+    updateUI({ rebuildThumbs: false });
+  }
+  showToast("Saved Kindle configuration");
+});
+
+kcConnectBtn?.addEventListener("click", async () => {
+  const ctl = store.kindleCtl;
+  const busy = store.device?.connected || (ctl && ["connecting", "checking", "syncing", "auth_required"].includes(ctl.state));
+  if (busy) {
+    showToast("Disconnecting Scribe…");
+    const res = await store.disconnectKindle();
+    if (res.status) { store.kindleCtl = res.status; updateUI({ rebuildThumbs: false }); }
+    return;
+  }
+  const host = (kcHostInput?.value || "").trim();
+  const cfg = host ? { host, mode: kcSelectedMode, shadow: !!kcShadowChk?.checked } : null;
+  const res = await store.connectKindle(cfg);
+  if (res.status) { store.kindleCtl = res.status; updateUI({ rebuildThumbs: false }); }
+});
+
+kcScanBtn?.addEventListener("click", async () => {
+  kcScanBtn.disabled = true;
+  kcScanBtn.textContent = "Scanning…";
+  try {
+    const res = await store.discoverKindle();
+    if (res.status) { store.kindleCtl = res.status; updateUI({ rebuildThumbs: false }); }
+    const n = (res.devices || []).length;
+    showToast(n ? `Found ${n} Kindle device${n > 1 ? "s" : ""}` : "No online Scribe found on USB or Tailscale");
+  } finally {
+    kcScanBtn.disabled = false;
+    kcScanBtn.textContent = "Scan";
+  }
+});
+
+kcLogsBtn?.addEventListener("click", async () => {
+  if (!kcLogsPanel) return;
+  const opening = kcLogsPanel.classList.contains("hidden");
+  kcLogsPanel.classList.toggle("hidden", !opening);
+  store.send({ type: "subscribe_logs", enabled: opening });
+  if (opening) await loadLogs();
+});
+
+kcCopyLogsBtn?.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(kcLogLines.map(formatLogEntry).join("\n"));
+    showToast("Copied logs to clipboard");
+  } catch {
+    showToast("Copy unavailable");
+  }
+});
+
+kcUpdateBtn?.addEventListener("click", async () => {
+  kcUpdateBtn.disabled = true;
+  kcUpdateBtn.textContent = "Updating…";
+  try {
+    const res = await store.updateSlate();
+    if (res.status) { store.kindleCtl = res.status; updateUI({ rebuildThumbs: false }); }
+    showToast(res.message || (res.ok ? "Updated!" : "Update failed"));
+  } catch {
+    showToast("Update failed");
+  } finally {
+    kcUpdateBtn.disabled = false;
+    kcUpdateBtn.textContent = "Update";
+  }
+});
+
+kcQuitBtn?.addEventListener("click", async () => {
+  closePopovers();
+  showToast("Stopping Slate & disconnecting Kindle…");
+  await store.shutdownServer();
+  stoppedOverlay?.classList.remove("closed");
+  updateUI({ rebuildThumbs: false });
+});
+
+store.on("kindle_ctl", (ctl) => {
+  updateUI({ rebuildThumbs: false });
+  if (ctl && ctl.state === "auth_required" && ctl.authUrl) {
+    toggleKindlePopover(true);
+    showToast("Tailscale SSH approval required", "Approve ↗", () => {
+      window.open(ctl.authUrl, "_blank", "noopener");
+    });
+  }
+});
+
+store.on("log_line", (entry) => {
+  if (!entry) return;
+  kcLogLines.push(entry);
+  if (kcLogLines.length > 400) kcLogLines.shift();
+  if (kcLogsPanel && !kcLogsPanel.classList.contains("hidden")) {
+    renderLogs();
+  }
+});
+
+store.on("page_state", ({ reason } = {}) => {
+  if (reason === "clear") {
+    showToast("Page cleared", "Undo", () => store.send({ type: "undo" }));
+  }
+});
+
+store.on("snapshot", () => {
+  if (kcLogsPanel && !kcLogsPanel.classList.contains("hidden")) {
+    store.send({ type: "subscribe_logs", enabled: true });
+    loadLogs();
+  }
+  if (!kcAutoPrompted && store.kindleCtl?.autoExit && !store.kindleCtl.configured && !store.device.connected) {
+    kcAutoPrompted = true;
+    // If the welcome card is hidden (e.g. returning to an existing session), open the setup popover
+    if (!welcomeCard || welcomeCard.classList.contains("hidden")) {
+      toggleKindlePopover(true);
+    }
+  }
+});
+
+// Close Kindle popover when clicking outside
+document.addEventListener("pointerdown", (e) => {
+  if (kindlePop && !kindlePop.classList.contains("closed")) {
+    if (!kindlePop.contains(e.target) && !statusPillBtn?.contains(e.target)) {
+      kindlePop.classList.add("closed");
+    }
+  }
 });
 
 updateUI();

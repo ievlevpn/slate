@@ -495,6 +495,10 @@ public:
                 const int64_t rem = 850 - (preNow - pendingRotateAtMs_);
                 pollMs = std::min(pollMs, rem > 1 ? static_cast<int>(rem) : 1);
             }
+            if (fastRotPollUntilMs_ > preNow) {
+                const int64_t rem = 100 - (preNow - lastRotMs);
+                pollMs = std::min(pollMs, rem > 1 ? static_cast<int>(rem) : 1);
+            }
             // Hold-to-snap timer wakeup (only active while holding pen tip still mid-stroke)
             const bool snapArmed = snapEnabled_ && penTouching_ && !strokeSnapped_ && !snapCheckedAtHold_ &&
                                    tool_ != 5 && !activeStroke_.pts.empty() &&
@@ -502,6 +506,11 @@ public:
             if (snapArmed) {
                 const int64_t rem = kSnapHoldMs - (preNow - penStillSinceMs_);
                 pollMs = std::min(pollMs, rem > 1 ? static_cast<int>(rem) : 1);
+            }
+            // XSync() inside present()/endStylusMode() can drain X11 events into Xlib's
+            // user-space queue; poll with 0 timeout so finger taps & ConfigureNotify never stall!
+            if (disp_.hasPendingX11()) {
+                pollMs = 0;
             }
 
             ::poll(pfds, nfds, pollMs);
@@ -543,7 +552,7 @@ public:
                 if (isConn) {
                     client_->enqueue(wire::encodeDeviceStatus(tel.batteryPct, tel.rssiDbm, tel.charging));
                 }
-                if ((battChanged || clkChanged) && (toolbarHidden_ || moreOpen_)) {
+                if ((battChanged || clkChanged) && (toolbarHidden_ || moreOpen_) && !penTouching_) {
                     redrawToolbar(RefreshMode::FastUi);
                 }
             }
@@ -552,7 +561,8 @@ public:
                 handleServerCmd(cmd);
             }
 
-            if (opts_.rawPen && now - lastRotMs >= 1200) {
+            const int64_t rotPollInterval = (now < fastRotPollUntilMs_) ? 100 : 1200;
+            if (opts_.rawPen && now - lastRotMs >= rotPollInterval) {
                 lastRotMs = now;
                 int newTurns = readFbQuarterTurns();
                 if (newTurns != map_.quarterTurns) {
@@ -586,31 +596,28 @@ public:
             if (closed) break;
             if (resized) {
                 pendingRotateAtMs_ = 0;
-                penTouching_ = false;
-                penOnToolbar_ = false;
-                penOutsidePaper_ = false;
-                penInRange_ = false;
-                disp_.setStylusStroke(false);
+                fastRotPollUntilMs_ = now + 1500;
+                moreOpen_ = false;
+                menuConfirmDelete_ = false;
+                resetTransientPenState();
                 gfx_.resize(disp_.width(), disp_.height());
                 landscape_ = (disp_.width() > disp_.height());
                 toolbarEdge_ = landscape_ ? landscapeEdge_ : portraitEdge_;
-                if (opts_.rawPen) {
-                    map_.quarterTurns = readFbQuarterTurns();
-                    decoder_.setMapping(map_);
-                    touchMap_.quarterTurns = map_.quarterTurns;
-                    touchGestures_.setMapping(touchMap_);
-                }
-                moreOpen_ = false;
-                menuConfirmDelete_ = false;
+                map_.quarterTurns = opts_.rawPen ? readFbQuarterTurns() : (landscape_ ? 1 : 0);
+                decoder_.setMapping(map_);
+                touchMap_.quarterTurns = map_.quarterTurns;
+                touchGestures_.setMapping(touchMap_);
                 clearSelection(false);
                 layoutToolbar();
                 if (overviewOpen_) {
                     const size_t cap = overviewGridCap();
+                    if (overviewCards_.size() > cap) overviewCards_.resize(cap);
                     overviewOffset_ = (overviewOffset_ / cap) * cap;
                     overviewConfirmDeletePage_ = -1;
                     requestOverviewWindow();
                 }
                 syncToolbarGeometry();
+                syncWetInkTool();
                 redrawAll(RefreshMode::Quality);
             } else if (exposed) {
                 redrawAll(RefreshMode::Quality);
@@ -622,14 +629,10 @@ public:
                 redrawAll(RefreshMode::Quality);
             }
             // Clear stale pen state if a BTN_TOUCH/BTN_TOOL_PEN release was ever missed
-            // (e.g., across rotation or near the bezel) so finger UI taps are never locked out.
+            // (e.g., across rotation or near the bezel) so finger UI taps & ink never jam.
             if ((penInRange_ || penTouching_ || penOnToolbar_ || penOutsidePaper_) &&
                 (now - lastPenEventMs_ >= 3000)) {
-                penInRange_ = false;
-                penTouching_ = false;
-                penOnToolbar_ = false;
-                penOutsidePaper_ = false;
-                disp_.setStylusStroke(false);
+                resetTransientPenState();
             }
 
             for (const auto& t : touches) {
@@ -751,13 +754,13 @@ public:
             }
         }
 
+        if (wet_) wet_->disconnect();
+        // Close the X11 window FIRST before unlocking winmgr orientation so our O:LR window
+        // is already unmapped (prevents winmgr deadlock / Kindle home stuck in landscape).
+        disp_.closeWindow();
         if (orientationLockedByUs_) {
             setWinmgrOrientationLock("U");
         }
-        if (wet_) wet_->disconnect();
-        // Close the X11 window immediately so the Kindle UI returns at once,
-        // even if NetClient is still unwinding a slow network attempt.
-        disp_.closeWindow();
         client_->stop();
         if (touchFd >= 0) ::close(touchFd);
         if (pwrFd >= 0) ::close(pwrFd);
@@ -934,16 +937,40 @@ private:
         return pr.y + static_cast<int>(std::clamp(ny, 0.0f, 1.0f) * std::max(0, pr.h - 1) + 0.5f);
     }
 
+    void resetTransientPenState() {
+        penInRange_ = false;
+        penTouching_ = false;
+        penOnToolbar_ = false;
+        penOutsidePaper_ = false;
+        penEraserNear_ = false;
+        penButtonNear_ = false;
+        activeStroke_ = {};
+        activeStrokeDirty_ = {};
+        pendingInkDirty_ = {};
+        pendingHiDirty_ = {};
+        strokeSnapped_ = false;
+        snapCheckedAtHold_ = false;
+        localErasing_ = false;
+        eraseMutated_ = false;
+        eraseBefore_.clear();
+        lassoDragging_ = false;
+        lassoOnBar_ = false;
+        lassoPoly_.clear();
+        disp_.setStylusStroke(false);
+        syncWetInkTool();
+    }
+
     Rect drawLocalSegment(uint8_t tool, uint8_t color, float width,
                           int x0, int y0, int x1, int y1, float pressure) {
+        const Rect clip = paperRect();
         const float r = strokeRadiusPx(tool, width, pressure);
         if (tool == 1) {
-            return gfx_.drawSegmentDarken(x0, y0, x1, y1, r, highlighterTint(color));
+            return gfx_.drawSegmentDarken(x0, y0, x1, y1, r, highlighterTint(color), clip);
         }
         const RGB col = disp_.hasColorPanel() ? kEinkColors[color % 5] : RGB{0, 0, 0};
         // Always draw opaque ink on e-ink: translucent alpha (e.g. 210 -> luma 45) gets dropped
         // by 1-bit WFM_A2/WFM_DU waveforms except where consecutive segments overlap at sample dots!
-        return gfx_.drawSegment(x0, y0, x1, y1, r, col, 255);
+        return gfx_.drawSegment(x0, y0, x1, y1, r, col, 255, clip);
     }
 
     Rect drawLocalStroke(const LocalStroke& s) {
@@ -1204,20 +1231,20 @@ private:
         int my = 16;
         switch (toolbarEdge_) {
             case ToolbarEdge::Top:
-                mx = std::clamp(moreBtnRect_.x + moreBtnRect_.w - mw, 16, W - mw - 16);
+                mx = std::clamp(moreBtnRect_.x + moreBtnRect_.w - mw, 16, std::max(16, W - mw - 16));
                 my = tr.y + tr.h + 10;
                 break;
             case ToolbarEdge::Bottom:
-                mx = std::clamp(moreBtnRect_.x + moreBtnRect_.w - mw, 16, W - mw - 16);
+                mx = std::clamp(moreBtnRect_.x + moreBtnRect_.w - mw, 16, std::max(16, W - mw - 16));
                 my = std::max(16, tr.y - mh - 10);
                 break;
             case ToolbarEdge::Left:
                 mx = tr.x + tr.w + 10;
-                my = std::clamp(moreBtnRect_.y + moreBtnRect_.h - mh, 16, H - mh - 16);
+                my = std::clamp(moreBtnRect_.y + moreBtnRect_.h - mh, 16, std::max(16, H - mh - 16));
                 break;
             case ToolbarEdge::Right:
                 mx = std::max(16, tr.x - mw - 10);
-                my = std::clamp(moreBtnRect_.y + moreBtnRect_.h - mh, 16, H - mh - 16);
+                my = std::clamp(moreBtnRect_.y + moreBtnRect_.h - mh, 16, std::max(16, H - mh - 16));
                 break;
         }
         moreMenuRect_ = {mx, my, mw, mh};
@@ -1810,6 +1837,8 @@ private:
         }
         if (pageIndex_ > 0) {
             --pageIndex_;
+            std::vector<uint8_t>().swap(backdropRgb_);
+            backdropW_ = backdropH_ = 0;
             syncPaperGeometry();
             if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlPagePrev));
             redrawAll(RefreshMode::Quality);
@@ -1828,6 +1857,8 @@ private:
             pages_.emplace_back();
             pageIndex_ = pages_.size() - 1;
         }
+        std::vector<uint8_t>().swap(backdropRgb_);
+        backdropW_ = backdropH_ = 0;
         syncPaperGeometry();
         if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlPageNext));
         redrawAll(RefreshMode::Quality);
@@ -1841,6 +1872,8 @@ private:
         }
         pages_.insert(pages_.begin() + static_cast<std::ptrdiff_t>(pageIndex_ + 1), LocalPage{});
         ++pageIndex_;
+        std::vector<uint8_t>().swap(backdropRgb_);
+        backdropW_ = backdropH_ = 0;
         syncPaperGeometry();
         if (notifyServer) client_->enqueue(wire::encodeCtrl(MsgType::CtrlPageNew));
         redrawAll(RefreshMode::Quality);
@@ -1857,7 +1890,12 @@ private:
             return;
         }
         if (!pages_.empty()) {
-            pageIndex_ = std::min<size_t>(targetIdx, pages_.size() - 1);
+            const size_t next = std::min<size_t>(targetIdx, pages_.size() - 1);
+            if (next != pageIndex_) {
+                std::vector<uint8_t>().swap(backdropRgb_);
+                backdropW_ = backdropH_ = 0;
+            }
+            pageIndex_ = next;
             syncPaperGeometry();
         }
         redrawAll(RefreshMode::Quality);
@@ -1878,6 +1916,7 @@ private:
             pages_[0].strokes.clear();
             pages_[0].undoStack.clear();
             pages_[0].redoStack.clear();
+            pages_[0].aspect = 0.0f;
             pageIndex_ = 0;
         } else {
             const size_t idx = (targetIdx == 0xFFFF)
@@ -1887,6 +1926,9 @@ private:
             if (pageIndex_ >= pages_.size()) pageIndex_ = pages_.size() - 1;
             else if (idx < pageIndex_) --pageIndex_;
         }
+        std::vector<uint8_t>().swap(backdropRgb_);
+        backdropW_ = backdropH_ = 0;
+        syncPaperGeometry();
         if (overviewOpen_) {
             buildLocalOverview();
             redrawAll(RefreshMode::Quality);
@@ -2009,7 +2051,8 @@ private:
         const int cardH = std::max(160, availH / rows);
         const int footerH = 56;
 
-        for (size_t i = 0; i < overviewCards_.size(); ++i) {
+        const size_t nCards = std::min(overviewCards_.size(), overviewGridCap());
+        for (size_t i = 0; i < nCards; ++i) {
             const int col = static_cast<int>(i) % cols;
             const int row = static_cast<int>(i) / cols;
             const int cx = cr.x + padX + col * (cardW + gapX);
@@ -2071,7 +2114,9 @@ private:
         const RGB dangerFg = disp_.hasColorPanel() ? RGB{186, 28, 46} : RGB{36, 36, 40};
 
         // Draw each thumbnail card
-        for (const auto& c : overviewCards_) {
+        const size_t drawCount = std::min(overviewCards_.size(), overviewGridCap());
+        for (size_t ci = 0; ci < drawCount; ++ci) {
+            const auto& c = overviewCards_[ci];
             const bool isCurrent = (c.pageIndex == pageIndex_);
             gfx_.fillRoundRect(c.cardRect, 16, {255, 255, 255});
             gfx_.strokeRoundRect(c.cardRect, 16,
@@ -2301,20 +2346,20 @@ private:
             const uint8_t labelLen = buf[off + 3];
             const uint16_t strokeCnt = readU16(off + 4);
             off += 6;
-            if (off + labelLen > buf.size()) break;
+            if (labelLen > buf.size() - off) break;
             if (labelLen > 0) {
                 c.label.assign(reinterpret_cast<const char*>(buf.data() + off), labelLen);
                 off += labelLen;
             }
             c.strokes.reserve(std::min<uint16_t>(strokeCnt, 200));
             for (uint16_t si = 0; si < strokeCnt; ++si) {
-                if (off + 4 > buf.size()) break;
+                if (4 > buf.size() - off) break;
                 OverviewStroke os{};
                 os.tool = buf[off];
                 os.color = std::min<uint8_t>(4, buf[off + 1]);
                 const uint16_t ptCnt = readU16(off + 2);
                 off += 4;
-                if (off + static_cast<size_t>(ptCnt) * 2 > buf.size()) {
+                if (static_cast<size_t>(ptCnt) * 2 > buf.size() - off) {
                     off = buf.size();
                     break;
                 }
@@ -2325,13 +2370,13 @@ private:
                 }
                 if (!os.pts.empty()) c.strokes.push_back(std::move(os));
             }
-            if (off + 9 > buf.size()) break;
+            if (9 > buf.size() - off) break;
             const uint16_t tw = readU16(off);
             const uint16_t th = readU16(off + 2);
             const uint8_t tch = buf[off + 4];
             const uint32_t tzlen = readU32(off + 5);
             off += 9;
-            if (off + tzlen > buf.size()) break;
+            if (static_cast<size_t>(tzlen) > buf.size() - off) break;
             if (tzlen > 0 && tw > 0 && th > 0 && tw <= 512 && th <= 512 && (tch == 1 || tch == 3)) {
                 const size_t rawLen = static_cast<size_t>(tw) * th * tch;
                 std::vector<uint8_t> raw(rawLen);
@@ -2412,12 +2457,9 @@ private:
                         case BtnAction::MenuRotate: {
                             const bool targetLandscape = !landscape_;
                             orientationLockedByUs_ = true;
-                            penTouching_ = false;
-                            penOnToolbar_ = false;
-                            penOutsidePaper_ = false;
-                            penInRange_ = false;
-                            disp_.setStylusStroke(false);
+                            resetTransientPenState();
                             pendingRotateAtMs_ = nowMs;
+                            fastRotPollUntilMs_ = nowMs + 1500;
                             disp_.setOrientation(targetLandscape);
                             setWinmgrOrientationLock(targetLandscape ? "R" : "U", true);
                             // Wait for ConfigureNotify (with 850 ms fallback) so we never
@@ -2463,19 +2505,9 @@ private:
             return toolbarRect().contains(x, y);
         }
 
-        if (toolbarHidden_) {
-            if (collapsedPillRect_.contains(x, y)) {
-                lastUiTapMs_ = nowMs;
-                toolbarHidden_ = false;
-                redrawAll(RefreshMode::FastUi);
-                return true;
-            }
-            return false;
-        }
-
         if (overviewOpen_) {
             lastUiTapMs_ = nowMs;
-            if (toolbarRect().contains(x, y)) {
+            if (!toolbarHidden_ && toolbarRect().contains(x, y)) {
                 handleToolbarTap(x, y);
             } else {
                 handleOverviewTap(x, y);
@@ -2486,6 +2518,16 @@ private:
         if (!selectedIdx_.empty() && !lassoBarRect_.empty() && lassoBarRect_.contains(x, y)) {
             lastUiTapMs_ = nowMs;
             return handleLassoBarTap(x, y);
+        }
+
+        if (toolbarHidden_) {
+            if (collapsedPillRect_.contains(x, y)) {
+                lastUiTapMs_ = nowMs;
+                toolbarHidden_ = false;
+                redrawAll(RefreshMode::FastUi);
+                return true;
+            }
+            return false;
         }
 
         if (!toolbarRect().contains(x, y)) return false;
@@ -2648,11 +2690,13 @@ private:
 
         // Optional backward-compatible footer carrying per-page aspect and causal ack_pen_ms
         float syncedAspect = 0.0f;
+        bool hasAspectFooter = false;
         bool hasAckPenMs = false;
         uint64_t ackPenMs = 0;
         if (off + 4 <= buf.size() && buf[off] == 0xA5) {
             const uint8_t fflags = buf[off + 1];
             if ((fflags & 0x01) != 0) {
+                hasAspectFooter = true;
                 const uint16_t a1000 = readU16(off + 2);
                 if (a1000 >= 350 && a1000 <= 3000) {
                     syncedAspect = static_cast<float>(a1000) / 1000.0f;
@@ -2688,12 +2732,17 @@ private:
             std::vector<LocalStroke>().swap(pages_[prevIdx].strokes);
             std::vector<UndoEntry>().swap(pages_[prevIdx].undoStack);
             std::vector<UndoEntry>().swap(pages_[prevIdx].redoStack);
+            // Clear stale slide backdrop from previous page so it doesn't flash before SYNC_BACKDROP
+            std::vector<uint8_t>().swap(backdropRgb_);
+            backdropW_ = backdropH_ = 0;
         }
         pages_.resize(safeCount);
         pageIndex_ = nextIdx;
         pages_[pageIndex_].strokes = std::move(hydrated);
-        if (syncedAspect > 0.1f || pages_[pageIndex_].strokes.empty()) {
+        if (hasAspectFooter) {
             pages_[pageIndex_].aspect = syncedAspect;
+        } else if (pages_[pageIndex_].strokes.empty()) {
+            pages_[pageIndex_].aspect = 0.0f;
         }
         pages_[pageIndex_].undoStack.clear();
         pages_[pageIndex_].redoStack.clear();
@@ -2766,6 +2815,7 @@ private:
     void handleServerCmd(const InboundCmd& cmd) {
         switch (static_cast<MsgType>(cmd.type)) {
             case MsgType::SetTool:
+                if (cmd.a != 5 && !selectedIdx_.empty()) clearSelection(true);
                 tool_ = cmd.a;
                 color_ = std::min<uint8_t>(4, cmd.b);
                 width_ = std::clamp(cmd.c / 10.0f, 0.8f, 24.0f);
@@ -2951,9 +3001,12 @@ private:
             }
         }
 
-        // Tap on toolbar / collapsed pill / open `...` popover / Page Overview with stylus
+        // Tap on toolbar / collapsed pill / open `...` popover / Page Overview with stylus.
+        // Never intercept Move/Up/Leave of an active canvas stroke/erase/lasso that drifted into
+        // the toolbar band (otherwise PenUp gets swallowed, leaking MTK stylus mode & localErasing_!).
         const bool inUiZone = moreOpen_ || overviewOpen_ || toolbarRect().contains(e.pos.x, e.pos.y);
-        if (inUiZone) {
+        const bool activeCanvasOp = penTouching_ && !penOnToolbar_ && !penOutsidePaper_;
+        if (penOnToolbar_ || (inUiZone && !activeCanvasOp)) {
             if (e.type == PenEvent::Type::Down) {
                 penOnToolbar_ = true;
                 penTouching_ = true;
@@ -2964,16 +3017,12 @@ private:
             }
             return;
         }
-        if (penOnToolbar_) {
-            if (e.type == PenEvent::Type::Up || e.type == PenEvent::Type::Leave) {
-                penOnToolbar_ = false;
-                penTouching_ = false;
-            }
-            return;
-        }
 
         // Ignore pen touches that begin in the gray margin outside an aspect-fitted paper sheet
-        if (e.type == PenEvent::Type::Down && !pr.contains(e.pos.x, e.pos.y)) {
+        // (except taps on the floating Lasso action pill, which may extend into the margin).
+        const bool onLassoBar = (tool_ == 5 && !selectedIdx_.empty() && !lassoBarRect_.empty() &&
+                                 lassoBarRect_.contains(e.pos.x, e.pos.y));
+        if (e.type == PenEvent::Type::Down && !pr.contains(e.pos.x, e.pos.y) && !onLassoBar) {
             penOutsidePaper_ = true;
             penTouching_ = true;
             return;
@@ -3037,6 +3086,7 @@ private:
                 eraseMutated_ = false;
                 eraseLocalAt(nx, ny);
             } else {
+                localErasing_ = false;
                 if (page().aspect <= 0.1f) {
                     const Rect cr = canvasRect();
                     page().aspect = static_cast<float>(std::max(1, cr.w)) / static_cast<float>(std::max(1, cr.h));
@@ -3190,6 +3240,7 @@ private:
     bool landscape_ = false;
     bool orientationLockedByUs_ = false;
     int64_t pendingRotateAtMs_ = 0;
+    int64_t fastRotPollUntilMs_ = 0;
     int batteryPct_ = -1;
     bool charging_ = false;
     std::string lastClockStr_ = "00:00";

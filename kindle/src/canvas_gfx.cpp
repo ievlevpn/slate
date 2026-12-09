@@ -247,15 +247,16 @@ void CanvasGfx::strokeCircle(int cx, int cy, int r, RGB c, int thickness) {
     }
 }
 
-Rect CanvasGfx::drawSegment(int x0, int y0, int x1, int y1, float radius, RGB c, uint8_t alpha) {
+Rect CanvasGfx::drawSegment(int x0, int y0, int x1, int y1, float radius, RGB c, uint8_t alpha, Rect clip) {
     const float r = std::max(0.8f, radius);
     const int pad = static_cast<int>(std::ceil(r)) + 2;
-    const Rect bbox = Rect{
+    Rect bbox = Rect{
         std::min(x0, x1) - pad,
         std::min(y0, y1) - pad,
         std::abs(x1 - x0) + 2 * pad + 1,
         std::abs(y1 - y0) + 2 * pad + 1,
     }.clipped(w_, h_);
+    if (!clip.empty()) bbox = bbox.intersected(clip);
     if (bbox.empty()) return bbox;
 
     const float dx = static_cast<float>(x1 - x0);
@@ -291,15 +292,16 @@ Rect CanvasGfx::drawSegment(int x0, int y0, int x1, int y1, float radius, RGB c,
     return bbox;
 }
 
-Rect CanvasGfx::drawSegmentDarken(int x0, int y0, int x1, int y1, float radius, RGB tint) {
+Rect CanvasGfx::drawSegmentDarken(int x0, int y0, int x1, int y1, float radius, RGB tint, Rect clip) {
     const float r = std::max(1.5f, radius);
     const int pad = static_cast<int>(std::ceil(r)) + 2;
-    const Rect bbox = Rect{
+    Rect bbox = Rect{
         std::min(x0, x1) - pad,
         std::min(y0, y1) - pad,
         std::abs(x1 - x0) + 2 * pad + 1,
         std::abs(y1 - y0) + 2 * pad + 1,
     }.clipped(w_, h_);
+    if (!clip.empty()) bbox = bbox.intersected(clip);
     if (bbox.empty()) return bbox;
 
     const float dx = static_cast<float>(x1 - x0);
