@@ -773,6 +773,21 @@ class BoardState:
 
         if is_laser_tool:
             if msg_type == MSG_PEN_NEAR:
+                if is_button:
+                    phase = "move" if self._hover_laser_active else "start"
+                    self._hover_laser_active = True
+                    return [
+                        {
+                            "type": "hover",
+                            "x": x,
+                            "y": y,
+                            "eraser": False,
+                            "laser": True,
+                            "laserDraw": True,
+                            "laserPhase": phase,
+                            "t": t_ms,
+                        }
+                    ]
                 out_l: list[dict[str, Any]] = []
                 if self._hover_laser_active:
                     self._hover_laser_active = False

@@ -206,6 +206,11 @@ function updateUI(opts = {}) {
     statusTitle.textContent = "Slate Stopped";
     statusMeta.textContent = "";
     batteryBadge.classList.remove("visible");
+  } else if (store._superseded) {
+    statusDot.className = "dot offline";
+    statusTitle.textContent = "Open in another tab";
+    statusMeta.textContent = "Click to resume";
+    batteryBadge.classList.remove("visible");
   } else if (!store.wsOpen) {
     statusDot.className = store.everConnected ? "dot offline" : "dot";
     statusTitle.textContent = store.everConnected ? "Reconnecting…" : "Connecting…";

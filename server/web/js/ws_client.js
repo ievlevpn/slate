@@ -52,16 +52,28 @@ export class SlateStore {
     window.addEventListener("pagehide", closeOnUnload);
     window.addEventListener("beforeunload", closeOnUnload);
 
-    // Deduplicate background Presenter Studio tabs (not /stage) so clicking Slate.app twice
-    // doesn't leave a forgotten background tab secretly holding the background server alive.
+    // Deduplicate Presenter Studio tabs across ALL browser windows/Spaces (not /stage)
+    // so forgotten background/other-window tabs never hold the local server alive after
+    // you close your active Slate tab.
     const isStudioTab = location.pathname === "/" || location.pathname === "/index.html";
-    if (isStudioTab && typeof BroadcastChannel !== "undefined") {
+    if (typeof BroadcastChannel !== "undefined") {
       try {
         this._tabChannel = new BroadcastChannel("slate-studio-tabs");
         this._tabChannel.onmessage = (ev) => {
           const d = ev.data;
           if (!d || d.id === this._tabId) return;
-          if (d.type === "studio_active" && document.hidden) {
+          if (d.type === "slate_shutdown") {
+            this.shutdownByUser = true;
+            clearTimeout(this._reconnectTimer);
+            if (this.ws) {
+              try { this.ws.close(1000, "shutdown"); } catch {}
+              this.ws = null;
+              this.wsOpen = false;
+            }
+            this.emit("status");
+            return;
+          }
+          if (isStudioTab && d.type === "studio_active") {
             this._superseded = true;
             clearTimeout(this._reconnectTimer);
             if (this.ws) {
@@ -72,22 +84,26 @@ export class SlateStore {
             }
           }
         };
-        this._tabChannel.postMessage({ type: "studio_active", id: this._tabId });
+        if (isStudioTab) {
+          this._tabChannel.postMessage({ type: "studio_active", id: this._tabId });
+        }
       } catch {}
     }
 
-    document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && !this._unloading && !this.shutdownByUser) {
-        this._superseded = false;
-        if (this._tabChannel) {
-          try { this._tabChannel.postMessage({ type: "studio_active", id: this._tabId }); } catch {}
-        }
-        if (!this.wsOpen) {
-          this._retryDelay = 400;
-          this._scheduleProbeReconnect();
-        }
+    const resumeIfActive = () => {
+      if (document.hidden || this._unloading || this.shutdownByUser) return;
+      const wasSuperseded = this._superseded;
+      this._superseded = false;
+      if (isStudioTab && this._tabChannel && (wasSuperseded || !this.wsOpen)) {
+        try { this._tabChannel.postMessage({ type: "studio_active", id: this._tabId }); } catch {}
       }
-    });
+      if (!this.wsOpen) {
+        this._retryDelay = 400;
+        this._scheduleProbeReconnect();
+      }
+    };
+    document.addEventListener("visibilitychange", resumeIfActive);
+    window.addEventListener("focus", resumeIfActive);
   }
 
   on(event, fn) {
@@ -292,7 +308,7 @@ export class SlateStore {
             const last = pts[pts.length - 1];
             const dx = msg.x - last[0];
             const dy = msg.y - last[1];
-            if (dx * dx + dy * dy >= 0.0000014 && pts.length < 2048) {
+            if (dx * dx + dy * dy >= 0.0000035 && pts.length < 8192) {
               pts.push([msg.x, msg.y]);
             }
           }
@@ -406,8 +422,17 @@ export class SlateStore {
   async shutdownServer() {
     this.shutdownByUser = true;
     clearTimeout(this._reconnectTimer);
+    if (this._tabChannel) {
+      try { this._tabChannel.postMessage({ type: "slate_shutdown", id: this._tabId }); } catch {}
+    }
     try {
       await fetch("/api/shutdown", { method: "POST" });
     } catch {}
+    if (this.ws) {
+      try { this.ws.close(1000, "shutdown"); } catch {}
+      this.ws = null;
+      this.wsOpen = false;
+    }
+    this.emit("status");
   }
 }

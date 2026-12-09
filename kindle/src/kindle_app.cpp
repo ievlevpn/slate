@@ -3039,14 +3039,25 @@ private:
         const float ny = ch > 1 ? static_cast<float>(std::clamp(e.pos.y - pr.y, 0, ch - 1)) / (ch - 1) : 0.0f;
         const float np = map_.maxPressure > 0 ? static_cast<float>(e.pressure) / map_.maxPressure : 0.65f;
 
-        // Dedicated Laser Pointer tool: glides red laser on Zoom (hover OR touch) without marking e-ink!
+        // Dedicated Laser Pointer tool: hover = glowing red pointer dot, touch/drag = full trace
+        // kept on screen until pen is lifted (without marking e-ink!).
         if (tool_ == 6 && !e.eraser) {
             if (e.type == PenEvent::Type::Leave) {
                 penTouching_ = false;
                 client_->enqueue(wire::encodePen(MsgType::PenLeave, nx, ny, 0.0, 0, static_cast<uint64_t>(e.t_ms)));
-            } else {
-                penTouching_ = (e.type == PenEvent::Type::Down || e.type == PenEvent::Type::Move);
-                client_->enqueue(wire::encodePen(MsgType::PenNear, nx, ny, 0.0, kFlagButton, static_cast<uint64_t>(e.t_ms)));
+            } else if (e.type == PenEvent::Type::Down) {
+                penTouching_ = true;
+                client_->enqueue(wire::encodePen(MsgType::PenDown, nx, ny, np, 0, static_cast<uint64_t>(e.t_ms)));
+            } else if (e.type == PenEvent::Type::Move) {
+                penTouching_ = true;
+                client_->enqueue(wire::encodePen(MsgType::PenMove, nx, ny, np, 0, static_cast<uint64_t>(e.t_ms)));
+            } else if (e.type == PenEvent::Type::Up) {
+                penTouching_ = false;
+                client_->enqueue(wire::encodePen(MsgType::PenUp, nx, ny, 0.0, 0, static_cast<uint64_t>(e.t_ms)));
+            } else if (e.type == PenEvent::Type::Near) {
+                penTouching_ = false;
+                const uint8_t lf = e.button ? kFlagButton : 0;
+                client_->enqueue(wire::encodePen(MsgType::PenNear, nx, ny, 0.0, lf, static_cast<uint64_t>(e.t_ms)));
             }
             return;
         }
